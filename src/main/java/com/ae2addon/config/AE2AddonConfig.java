@@ -8,7 +8,8 @@ import net.neoforged.fml.config.ModConfig;
  * AE2Addon 配置文件（config/ae2addon-common.toml）。
  * <p>
  * 2026-08-27 21:17 sensei 要求：并行上限可配（0=无限制），顺带把其他
- * 调参点全部暴露。所有配置项在游戏内改完后需重启生效（静态缓存）。
+ * 调参点全部暴露。配置改动经 ModConfigEvent 热加载（见 onConfigEvent / apply），**游戏内改完即可生效，无需重启**；
+ * apply() 会把新值写入各使用类的静态缓存。
  */
 public final class AE2AddonConfig {
 
@@ -225,7 +226,7 @@ public final class AE2AddonConfig {
         com.ae2addon.cell.UnlimitedCellInventory.INFINITE = infiniteItemAmount();
     }
 
-    // ── 读取（静态缓存，重启生效）──
+    // ── 读取（getter；返回值由 apply() 写入各使用类的静态缓存）──
 
     /** 最大同时执行批次（0 → Integer.MAX_VALUE 无限制）。 */
     public static int maxConcurrent() {
