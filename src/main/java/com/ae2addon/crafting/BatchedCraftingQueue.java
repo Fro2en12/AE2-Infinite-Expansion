@@ -212,9 +212,12 @@ public final class BatchedCraftingQueue {
         orders.removeIf(o -> o.getLevel() == null
                 || o.getLevel().getServer() != server);
         try {
-            var overworld = server.overworld();
-            var data = com.ae2addon.data.MegaOrderSavedData.get(overworld);
-            var snapshots = data.getOrders();
+            // 收齐所有已加载维度的快照：saveAll 按 order.getLevel() 分维度写入，
+            // 只读主世界那一份会让非主世界维度写下的快照永远恢复不回来。
+            var snapshots = new ArrayList<com.ae2addon.data.MegaOrderSavedData.OrderSnapshot>();
+            for (var level : server.getAllLevels()) {
+                snapshots.addAll(com.ae2addon.data.MegaOrderSavedData.get(level).getOrders());
+            }
             for (var snap : snapshots) {
                 var level = server.getLevel(snap.dimension);
                 if (level == null) {
