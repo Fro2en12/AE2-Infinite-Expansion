@@ -2,6 +2,10 @@ package com.ae2addon.mixin;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MethodNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
@@ -9,21 +13,8 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Mixin 条件加载插件：检测 AE2 是否为 GT 系 fork（如 15.267.4）。
- * <p>
- * GT 系 AE2 fork 深度魔改原版：缺 ExecutingCraftingJob 类、字段/方法名不同，
- * 我们基于原版 15.4.10 写的深度 mixin（CraftingCpuLogic/CraftingService/Grid 等）
- * 在其上必然 PREINJECT 失败（ClassMetadataNotFound / NPE / cannot inject merged）。
- * 检测到 fork 时禁用这些 mixin，保游戏能进（集成 CPU 退化为 16 线程基础功能，
- * 巨型订单等高级功能不可用，但绝不崩）。
- * <p>
- * ⚠ 血泪教训（2026-08-21 crash8/crash9）：
- * 1. 禁止用 Class.forName 探测——即使 initialize=false 也会加载类，
- *    会把 gtlcore 等 mod 的 mixin 目标类提前加载 → "loaded too early" 崩。
- *    用 getResource 查 class 文件是否存在（零类加载）。
- * 2. 禁止引用 AE2Addon 主类（LOGGER 等）——会触发 @Mod 类初始化
- *    （注册网络通道），在 mixin 早期阶段加载大量 MC 类，连累 modernfix 等
- *    其他 mod 的 mixin 全部崩。用独立的 LogManager.getLogger。
+ * Mixin 条件加载插件：检测 AE2 是否为 GT 系 fork（缺 ExecutingCraftingJob 类）。
+ * 检测到 fork 时只禁用深度合成内部 mixin，保留 UI/工具/Grid/Accessor mixin。
  */
 public final class AE2AddonMixinPlugin implements IMixinConfigPlugin {
 
@@ -37,7 +28,7 @@ public final class AE2AddonMixinPlugin implements IMixinConfigPlugin {
                 .getResource("appeng/crafting/execution/ExecutingCraftingJob.class") != null;
         if (!hasJobClass) {
             LOGGER.warn("[ae2addon] 检测到非标准 AE2（缺 ExecutingCraftingJob 类），"
-                    + "深度 mixin 已禁用，集成 CPU 退化为基础功能（16 线程）");
+                    + "深度合成 mixin 已禁用，集成 CPU 退化为基础功能（16 线程）");
         }
         return !hasJobClass;
     }
@@ -54,23 +45,11 @@ public final class AE2AddonMixinPlugin implements IMixinConfigPlugin {
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
         if (!GT_AE2) {
-            // 原版/兼容 AE2：CraftingCpuLogicMixin 将被应用（priority 1200 先于
-            // gtlcore 等，注入基于原始方法，限流/批量推送全部生效）→ 立即置位，
-            // 与运行状态无关（修复 CPU 空闲时线程数被压成 16 的时序 bug，
-            // 2026-08-21 sensei 截图：合成CPU 两个处理器各显示 16）。
-            // CraftingCompat 是无副作用普通类（仅 volatile boolean），引用安全。
-            if (mixinClassName.endsWith("CraftingCpuLogicMixin")) {
-                com.ae2addon.crafting.CraftingCompat.timeSliceActive = true;
-            }
             return true;
         }
-        // GT fork：保留 accessor + GridMixin（CPU 识别必需，目标方法稳定），
-        // 禁用其余深度注入 mixin（它们基于原版 15.4.10 的类/字段，GT fork 必崩）。
-        // GridMixin 必须保留：AE2 的 getMachines 按精确运行时类匹配，
-        // 没有它集成 CPU 子类方块无法被识别为 CPU（sensei 截图：合成CPU 列表空）。
-        boolean isAccessor = mixinClassName.endsWith("CraftingCPUClusterAccessor");
-        boolean isGridMixin = mixinClassName.endsWith("GridMixin");
-        boolean disabled = !(isAccessor || isGridMixin);
+        // GT fork 仅禁用依赖 ExecutingCraftingJob 的深度合成 mixin
+        boolean disabled = mixinClassName.endsWith("CraftingCpuLogicMixin")
+                || mixinClassName.endsWith("CraftingServiceMixin");
         if (disabled) {
             LOGGER.info("[ae2addon] GT AE2 兼容模式：跳过 mixin {}", mixinClassName);
         }
@@ -87,12 +66,37 @@ public final class AE2AddonMixinPlugin implements IMixinConfigPlugin {
     }
 
     @Override
-    public void preApply(String targetClassName, org.objectweb.asm.tree.ClassNode targetClass,
+    public void preApply(String targetClassName, ClassNode targetClass,
                          String mixinClassName, IMixinInfo mixinInfo) {
     }
 
     @Override
-    public void postApply(String targetClassName, org.objectweb.asm.tree.ClassNode targetClass,
+    public void postApply(String targetClassName, ClassNode targetClass,
                           String mixinClassName, IMixinInfo mixinInfo) {
+        if (mixinClassName.endsWith("CraftingCpuLogicMixin")) {
+            boolean hasTaskLimit = false;
+            boolean hasProviderLimit = false;
+            for (MethodNode method : targetClass.methods) {
+                if (!"executeCrafting".equals(method.name)) {
+                    continue;
+                }
+                for (AbstractInsnNode insn : method.instructions) {
+                    if (insn instanceof MethodInsnNode call) {
+                        if (call.name.contains("ae2addon$limitTaskIteration")) {
+                            hasTaskLimit = true;
+                        } else if (call.name.contains("ae2addon$limitProviderIteration")) {
+                            hasProviderLimit = true;
+                        }
+                    }
+                }
+            }
+            if (hasTaskLimit && hasProviderLimit) {
+                com.ae2addon.crafting.CraftingCompat.timeSliceActive = true;
+            } else {
+                LOGGER.warn("[ae2addon] CraftingCpuLogicMixin 时间片限流未完整命中 "
+                        + "(taskLimit={}, providerLimit={})，保持 timeSliceActive=false（回退 16 线程）",
+                        hasTaskLimit, hasProviderLimit);
+            }
+        }
     }
 }

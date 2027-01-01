@@ -71,9 +71,7 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
      * 已被 GTL 界面 mixin 强转 CraftingPlan 崩溃，废弃）。
      * key 是模拟拦截创建的真 CraftingPlan 实例（提交时同实例传入）。
      */
-    @Unique
-    private static final java.util.IdentityHashMap<ICraftingPlan, Object[]>
-            ae2addon$deferredContexts = new java.util.IdentityHashMap<>();
+    // 超限订单上下文已迁移至 CraftingCompat.DEFERRED_CONTEXTS（服务端停止时统一清理）
 
     /**
      * 上下文缓存容量上限（防泄漏：计划被取消/requester 消失时条目永不 remove，
@@ -108,6 +106,18 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
     private void ae2addon$tickLaneMaintenance(CallbackInfo callback) {
         for (var blockEntity : IntegratedCPURegistry.all()) {
             if (blockEntity.isRemoved() || !blockEntity.isFormed()) {
+                continue;
+            }
+            appeng.api.networking.IGrid beGrid = null;
+            try {
+                var node = blockEntity.getMainNode() == null
+                        ? null : blockEntity.getMainNode().getNode();
+                if (node != null) {
+                    beGrid = node.getGrid();
+                }
+            } catch (RuntimeException ignored) {
+            }
+            if (beGrid != this.grid) {
                 continue;
             }
             blockEntity.refreshLanes();
@@ -186,9 +196,11 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
                         ICraftingPlan replacement = ae2addon$buildModuleSettlePlan(
                                 this.grid, module, finalKey, amount);
                         if (replacement != null) {
-                            com.ae2addon.AE2Addon.LOGGER.warn(
-                                    "[ae2addon] submitJob替换增殖计划: what={} amount={}（VM计划缺失自身种子，改用模块即时结算计划）",
-                                    finalKey, amount);
+                            if (CraftingCompat.debugLogs) {
+                                com.ae2addon.AE2Addon.LOGGER.info(
+                                        "[ae2addon] submitJob替换增殖计划: what={} amount={}（VM计划缺失自身种子，改用模块即时结算计划）",
+                                        finalKey, amount);
+                            }
                             // 直接提交替换计划（@Inject 无法改原方法参数）。
                             // target 为集成 CPU 簇时直接提交；target==null（终端
                             // 自动选 CPU）时从注册表挑本网格空闲 lane 提交。
@@ -222,7 +234,7 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
         }
 
         // 巨型订单识别：从上下文缓存取（模拟拦截创建的真 CraftingPlan 实例）
-        Object[] ctx = ae2addon$deferredContexts.remove(job);
+        Object[] ctx = CraftingCompat.DEFERRED_CONTEXTS.remove(job);
         if (ctx != null) {
             if (CraftingCompat.debugLogs) {
                 com.ae2addon.AE2Addon.LOGGER.info(
@@ -327,11 +339,11 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
             ICraftingSimulationRequester simRequester, AEKey what, long amount,
             CalculationStrategy strategy,
             CallbackInfoReturnable<Future<ICraftingPlan>> callback) {
-        // 2026-08-27：handler 是否被调用的诊断（非 debug——VM 环境下曾出现
-        // handler 完全不执行/被抢先，debug 日志看不到，改 WARN 定位）。
-        com.ae2addon.AE2Addon.LOGGER.warn(
-                "[ae2addon] 模拟拦截被调用 what={} amount={} isCancelled={}",
-                what, amount, callback.isCancelled());
+        if (CraftingCompat.debugLogs) {
+            com.ae2addon.AE2Addon.LOGGER.info(
+                    "[ae2addon] 模拟拦截被调用 what={} amount={} isCancelled={}",
+                    what, amount, callback.isCancelled());
+        }
         // 2026-08-29 诊断已清理：此前打印 getCraftingFor/getProviders 定位
         // 「用成品合成成品」，根因是接口 getEmitableItems 重写导致 canEmit=true，
         // 与第三方 mixin 无关，诊断代码已移除。
@@ -375,12 +387,7 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
         // 把 10^16~10^18 级合法订单误判超限、拆出天文数字批次（sensei 拍板）。
         var analysis = RequirementCalculator.analyze(
                 grid, what, amount, BatchedCraftingOrder.OVERFLOW_THRESHOLD);
-        // 2026-08-27：analyze 结果非 debug（VM 环境下曾判定未超限/异常，需无条件可见）
-        com.ae2addon.AE2Addon.LOGGER.warn(
-                "[ae2addon] 模拟拦截结果: what={} amount={} 超限={} 截断={} perBatch={} perUnit数={}",
-                what, amount, analysis.oversized, analysis.truncated,
-                analysis.maxSafeBatch,
-                analysis.perUnit == null ? -1 : analysis.perUnit.size());
+
         if (CraftingCompat.debugLogs) {
             com.ae2addon.AE2Addon.LOGGER.info(
                     "[ae2addon][debug] 模拟拦截: what={} amount={} 超限={} 截断={} perBatch={} 耗时={}ms",
@@ -430,12 +437,11 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
             com.ae2addon.AE2Addon.LOGGER.warn(
                     "[ae2addon] 模拟拦截: simRequester节点获取失败", e);
         }
-        ae2addon$deferredContexts.put(realPlan, new Object[]{
+        CraftingCompat.DEFERRED_CONTEXTS.put(realPlan, new Object[]{
                 grid, serverLevel, simNode, amount, perBatch,
                 java.util.UUID.randomUUID(), analysis.truncated});
-        if (ae2addon$deferredContexts.size() > AE2ADDON_DEFERRED_CONTEXT_MAX) {
-            // 防泄漏：超限清空（条目生命周期短，偶尔重拦截无害）
-            ae2addon$deferredContexts.clear();
+        if (CraftingCompat.DEFERRED_CONTEXTS.size() > AE2ADDON_DEFERRED_CONTEXT_MAX) {
+            CraftingCompat.DEFERRED_CONTEXTS.clear();
         }
         callback.setReturnValue(CompletableFuture.completedFuture(realPlan));
         if (CraftingCompat.debugLogs) {
@@ -519,21 +525,49 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
             return null;
         }
         var outs = chosen.getOutputs();
-        // 2026-09-08 AE2 19 适配：IPatternDetails.getOutputs() 在 AE2 19 返回
-        // List<GenericStack>（javap ae2-19.2.17 实证），上游的 length / [0] 改为
-        // size() / get(0)。
-        long outPer = outs != null && !outs.isEmpty() && outs.get(0) != null
-                ? Math.max(1, outs.get(0).amount()) : 1;
-        long times = Math.max(1, (amount + outPer - 1) / outPer);
+        long outPer = 0L;
+        if (outs != null) {
+            for (var o : outs) {
+                if (o != null && o.what() != null && o.what().equals(what) && o.amount() > 0) {
+                    try {
+                        outPer = Math.addExact(outPer, o.amount());
+                    } catch (ArithmeticException overflow) {
+                        return null;
+                    }
+                }
+            }
+        }
+        if (outPer <= 0) {
+            return null;
+        }
+        long selfInputPer = 0L;
+        for (var inputGroup : chosen.getInputs()) {
+            if (inputGroup == null || inputGroup.getPossibleInputs() == null
+                    || inputGroup.getPossibleInputs().length == 0) {
+                continue;
+            }
+            var gs = inputGroup.getPossibleInputs()[0];
+            if (gs != null && what.equals(gs.what()) && gs.amount() > 0) {
+                try {
+                    long per = Math.multiplyExact(gs.amount(), Math.max(1L, inputGroup.getMultiplier()));
+                    selfInputPer = Math.addExact(selfInputPer, per);
+                } catch (ArithmeticException overflow) {
+                    return null;
+                }
+            }
+        }
+        long divisor;
+        if (selfInputPer > 0) {
+            long netGain = outPer - selfInputPer;
+            if (netGain <= 0) {
+                return null;
+            }
+            divisor = netGain;
+        } else {
+            divisor = outPer;
+        }
+        long safeTimes = (amount - 1L) / divisor + 1L;
         var used = new KeyCounter();
-        // 2026-09-09：去掉 Integer.MAX 截断——TaskProgress.value 是 long（反编译
-        // 字节码实证 getfield value:J），100 亿级增殖单（times=5e9）此前被砍到
-        // 21.4 亿次 → 任务值归零但产物不足 → 首次卡 100% 不完成（sensei 实测：
-        // 100 亿单要下两次才出 200 亿）。long 域完整执行；ScaledPattern 批量
-        // N× 乘法溢出由 multiplyExact 异常自动回退 1×（已有保护）。
-        long safeTimes = times;
-        // 自指种子集合（产物=输入的增殖配方，如模板复制）：种子 used 只放 1
-        // 份起手——全量备 N 个自身种子备不齐；CPU 逐次结算靠产物倍增滚雪球。
         java.util.Set<AEKey> selfKeys = new java.util.HashSet<>();
         if (outs != null) {
             for (var o : outs) {
@@ -545,115 +579,122 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
         java.util.Map<appeng.api.crafting.IPatternDetails, Long> patternTimes =
                 new java.util.HashMap<>();
         patternTimes.put(chosen, safeTimes);
-        // 2026-09-09 递归材料展开：非自指输入若网络库存不足，展开其合成配方链
-        // （材料自己的配方样板，可能多级），只有真叶子才进 used。
         java.util.Set<AEKey> materialGuard = new java.util.HashSet<>(selfKeys);
+        java.util.Map<AEKey, java.math.BigInteger> totalNeeds = new java.util.HashMap<>();
         for (var inputGroup : chosen.getInputs()) {
             if (inputGroup == null || inputGroup.getPossibleInputs() == null
                     || inputGroup.getPossibleInputs().length == 0) {
                 continue;
             }
             var gs = inputGroup.getPossibleInputs()[0];
-            if (gs == null || gs.what() == null) {
+            if (gs == null || gs.what() == null || gs.amount() <= 0) {
                 continue;
+            }
+            long mult = Math.max(1L, inputGroup.getMultiplier());
+            long needPer;
+            try {
+                needPer = Math.multiplyExact(gs.amount(), mult);
+            } catch (ArithmeticException overflow) {
+                return null;
             }
             if (selfKeys.contains(gs.what())) {
-                used.add(gs.what(), 1); // 自指种子：1 份起手
+                used.add(gs.what(), needPer);
+                totalNeeds.merge(gs.what(), java.math.BigInteger.valueOf(needPer), java.math.BigInteger::add);
                 continue;
             }
-            long mult = Math.max(1, inputGroup.getMultiplier());
-            long needPer = gs.amount() * mult;
-            if (needPer <= 0) {
-                continue;
-            }
-            // 库存抵扣：网络可提取的先用库存，缺口才展开配方链
             long needTotal;
             try {
                 needTotal = Math.multiplyExact(needPer, safeTimes);
             } catch (ArithmeticException overflow) {
-                // 超出 long 记账上限：放行原路径（模拟拦截/拆批会处理）
-                used.add(gs.what(), Long.MAX_VALUE / 2);
-                continue;
+                return null;
             }
             if (needTotal <= 0) {
                 continue;
             }
-            ae2addon$expandMaterial(grid, module, gs.what(), needTotal,
-                    used, patternTimes, materialGuard, 0);
+            totalNeeds.merge(gs.what(), java.math.BigInteger.valueOf(needTotal), java.math.BigInteger::add);
+            if (!ae2addon$expandMaterial(grid, module, gs.what(), needTotal,
+                    used, patternTimes, materialGuard, totalNeeds, 0)) {
+                return null;
+            }
         }
+        long planBytes = Math.max(1L, java.math.BigInteger.valueOf(patternTimes.size())
+                .multiply(java.math.BigInteger.valueOf(8L))
+                .add(totalNeeds.entrySet().stream()
+                        .map(e -> {
+                            int apb = Math.max(1, e.getKey().getType().getAmountPerByte());
+                            java.math.BigInteger apbBI = java.math.BigInteger.valueOf(apb);
+                            return e.getValue().add(apbBI.subtract(java.math.BigInteger.ONE)).divide(apbBI);
+                        })
+                        .reduce(java.math.BigInteger.ZERO, java.math.BigInteger::add))
+                .min(java.math.BigInteger.valueOf(Long.MAX_VALUE)).longValue());
         var plan = new appeng.crafting.CraftingPlan(
                 new appeng.api.stacks.GenericStack(what, amount),
-                Long.MAX_VALUE,
-                false,            // simulation
-                false,            // multiplePaths
+                planBytes,
+                false,
+                false,
                 used,
-                new KeyCounter(), // emittedItems
-                new KeyCounter(), // missingItems（自指种子由 used 提取，网络有即可）
+                new KeyCounter(),
+                new KeyCounter(),
                 patternTimes);
-        com.ae2addon.AE2Addon.LOGGER.warn(
-                "[ae2addon] 模块即时结算: what={} amount={} 配方={} times={} 输入={}种（绕开 VM 模拟）",
-                what, amount, chosen.getClass().getSimpleName(), safeTimes, used.size());
+        if (CraftingCompat.debugLogs) {
+            com.ae2addon.AE2Addon.LOGGER.info(
+                    "[ae2addon] 模块即时结算: what={} amount={} 配方={} times={} 输入={}种（绕开 VM 模拟）",
+                    what, amount, chosen.getClass().getSimpleName(), safeTimes, used.size());
+        }
         return plan;
     }
 
-    // ── 增殖材料递归展开（2026-09-09）──
-
-    /**
-     * 递归展开材料的配方链：非自指输入若网络库存不足，则把缺口转交该材料的
-     * 合成配方（子任务），直到叶子（无配方/库存充足）。支持多级：增殖要钻石、
-     * 钻石没货但钻石有配方（材料链 A→B→C…层层合成）。
-     *
-     * @param used 需要从网络库存提取的叶子材料（真库存/无配方才进 used）
-     * @param patternTimes 合成配方执行次数（增殖样板 + 材料子配方共享）
-     * @param guard 防环：已展开过的材料 key 集合（自身种子已处理）
-     * @param depth 递归深度上限（防配方环 A→B→A 死循环）
-     */
     @Unique
-    private void ae2addon$expandMaterial(appeng.api.networking.IGrid grid,
+    private boolean ae2addon$expandMaterial(appeng.api.networking.IGrid grid,
             com.ae2addon.block.AssemblerCoreBE module, AEKey material, long need,
             KeyCounter used,
             java.util.Map<appeng.api.crafting.IPatternDetails, Long> patternTimes,
-            java.util.Set<AEKey> guard, int depth) {
+            java.util.Set<AEKey> guard,
+            java.util.Map<AEKey, java.math.BigInteger> totalNeeds,
+            int depth) {
         try {
             if (need <= 0 || material == null) {
-                return;
+                return true;
             }
             if (depth > 12) {
-                // 展开深度超限（疑似配方环）：剩余缺口退回叶子，由库存/缺料自然处理
                 used.add(material, need);
-                return;
+                return true;
             }
             if (!guard.add(material)) {
-                // 已在展开链上：配方环（A→B→A）。缺口无法自举，当叶子处理。
                 used.add(material, need);
-                return;
+                return true;
             }
             try {
-                // 1) 库存抵扣：网络能直接提取的先用库存（含无限元件哨兵）
+                long alreadyClaimed = used.get(material);
+                long queryAmount;
+                try {
+                    queryAmount = Math.addExact(alreadyClaimed, need);
+                } catch (ArithmeticException overflow) {
+                    queryAmount = Long.MAX_VALUE;
+                }
                 long inStock = 0;
                 try {
                     var storage = grid.getStorageService().getInventory();
-                    // SIMULATE 探活可提取量（不真实扣库）；返回 min(need, 实际可得)
-                    inStock = storage.extract(material, need,
+                    long totalInStock = storage.extract(material, queryAmount,
                             appeng.api.config.Actionable.SIMULATE,
                             appeng.api.networking.security.IActionSource.empty());
+                    inStock = Math.min(need, Math.max(0L, totalInStock - alreadyClaimed));
                 } catch (RuntimeException inventoryError) {
                     inStock = 0;
                 }
                 if (inStock >= need) {
-                    used.add(material, need); // 库存够：整需求进 used（CPU 从网络提取）
-                    return;
+                    used.add(material, need);
+                    return true;
                 }
                 if (inStock > 0) {
                     used.add(material, inStock);
                     need -= inStock;
                 }
-                // 2) 剩余缺口：找材料的合成配方（合成族 + 模块白名单）
                 java.util.Collection<appeng.api.crafting.IPatternDetails> recipes =
                         grid.getCraftingService().getCraftingFor(material);
                 if (recipes == null || recipes.isEmpty()) {
-                    used.add(material, need); // 无配方叶子：缺口回 used（库存不够自然缺料）
-                    return;
+                    used.add(material, need);
+                    return true;
                 }
                 appeng.api.crafting.IPatternDetails sub = null;
                 for (var p : recipes) {
@@ -664,12 +705,9 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
                     }
                 }
                 if (sub == null) {
-                    // 无可用配方：叶子（虚拟结算只认模块白名单合成族；真实机器配方
-                    // 不在白名单的走原版模拟路径，这里不展开避免误判）
                     used.add(material, need);
-                    return;
+                    return true;
                 }
-                // 3) 子配方执行次数 = ceil(need / 单次产出 material 量)
                 long subOut = 0;
                 for (var o : sub.getOutputs()) {
                     if (o != null && o.what() != null && o.what().equals(material)) {
@@ -678,21 +716,30 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
                 }
                 if (subOut <= 0) {
                     used.add(material, need);
-                    return;
+                    return true;
                 }
-                long subTimes = Math.max(1, (need + subOut - 1) / subOut);
-                patternTimes.merge(sub, subTimes, Long::sum);
-                // 4) 递归子配方的输入
+                long subTimes = (need - 1L) / subOut + 1L;
+                try {
+                    patternTimes.merge(sub, subTimes, Math::addExact);
+                } catch (ArithmeticException overflow) {
+                    return false;
+                }
                 for (var inputGroup : sub.getInputs()) {
                     if (inputGroup == null || inputGroup.getPossibleInputs() == null
                             || inputGroup.getPossibleInputs().length == 0) {
                         continue;
                     }
                     var subGs = inputGroup.getPossibleInputs()[0];
-                    if (subGs == null || subGs.what() == null) {
+                    if (subGs == null || subGs.what() == null || subGs.amount() <= 0) {
                         continue;
                     }
-                    // 子配方输入若与子配方产物同种（子增殖/环），跳过（种子交给上层自指逻辑）
+                    long subMult = Math.max(1L, inputGroup.getMultiplier());
+                    long subPer;
+                    try {
+                        subPer = Math.multiplyExact(subGs.amount(), subMult);
+                    } catch (ArithmeticException overflow) {
+                        return false;
+                    }
                     boolean subSelf = false;
                     for (var so : sub.getOutputs()) {
                         if (so != null && so.what() != null
@@ -702,29 +749,32 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
                         }
                     }
                     if (subSelf) {
-                        used.add(subGs.what(), 1); // 子增殖种子：1 份起手
+                        used.add(subGs.what(), subPer);
+                        totalNeeds.merge(subGs.what(), java.math.BigInteger.valueOf(subPer), java.math.BigInteger::add);
                         continue;
                     }
-                    long subMult = Math.max(1, inputGroup.getMultiplier());
                     long subNeed;
                     try {
-                        subNeed = Math.multiplyExact(
-                                Math.multiplyExact(subGs.amount(), subMult), subTimes);
+                        subNeed = Math.multiplyExact(subPer, subTimes);
                     } catch (ArithmeticException overflow) {
-                        used.add(subGs.what(), Long.MAX_VALUE / 2);
-                        continue;
+                        return false;
                     }
                     if (subNeed > 0) {
-                        ae2addon$expandMaterial(grid, module, subGs.what(), subNeed,
-                                used, patternTimes, guard, depth + 1);
+                        totalNeeds.merge(subGs.what(), java.math.BigInteger.valueOf(subNeed), java.math.BigInteger::add);
+                        if (!ae2addon$expandMaterial(grid, module, subGs.what(), subNeed,
+                                used, patternTimes, guard, totalNeeds, depth + 1)) {
+                            return false;
+                        }
                     }
                 }
+                return true;
             } finally {
                 guard.remove(material);
             }
         } catch (RuntimeException e) {
             com.ae2addon.AE2Addon.LOGGER.warn(
                     "[ae2addon] 材料递归展开异常（material={}）: {}", material, e.toString());
+            return false;
         }
     }
 
@@ -975,7 +1025,7 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
     }
 
     @Unique
-    private static int ae2addon$lastRegisteredCount = -1;
+    private int ae2addon$lastRegisteredCount = -1;
 
     // ── IntegratedCraftingServiceBridge 实现 ──
 

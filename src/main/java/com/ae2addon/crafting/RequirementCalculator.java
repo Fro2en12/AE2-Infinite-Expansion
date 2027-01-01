@@ -77,6 +77,12 @@ public final class RequirementCalculator {
 
     private RequirementCalculator() {}
 
+    public static void clearCache() {
+        synchronized (CACHES) {
+            CACHES.clear();
+        }
+    }
+
     /** 单个网格的缓存。 */
     private static final class GridCache {
         final LinkedHashMap<AEKey, CachedNeeds> entries =
@@ -100,6 +106,8 @@ public final class RequirementCalculator {
          * （否则网络无该中间物库存 → MISSING_INGREDIENT，sensei 实测 18:31）。
          */
         final Map<AEKey, BigInteger> perUnitLeafNeeds;
+        /** 多候选 Tag/Fuzzy 叶子材料的可选替代列表（按实际库存分配，防止仅按单一变体判缺料）。 */
+        final Map<AEKey, List<AEKey>> leafAlternatives;
         /** 展开时用到的每个物品的配方列表快照（校验：getCraftingFor 是否还是这些） */
         final Map<AEKey, Collection<IPatternDetails>> snapshots;
         final boolean truncated;
@@ -109,11 +117,13 @@ public final class RequirementCalculator {
         CachedNeeds(Map<AEKey, BigInteger> perUnit,
                     Map<IPatternDetails, BigInteger> perUnitPatternTimes,
                     Map<AEKey, BigInteger> perUnitLeafNeeds,
+                    Map<AEKey, List<AEKey>> leafAlternatives,
                     Map<AEKey, Collection<IPatternDetails>> snapshots,
                     boolean truncated) {
             this.perUnit = perUnit;
             this.perUnitPatternTimes = perUnitPatternTimes;
             this.perUnitLeafNeeds = perUnitLeafNeeds;
+            this.leafAlternatives = leafAlternatives;
             this.snapshots = snapshots;
             this.truncated = truncated;
         }
@@ -171,6 +181,14 @@ public final class RequirementCalculator {
                 oversized = true;
             }
         }
+        if (!oversized) {
+            for (var e : cached.perUnitPatternTimes.values()) {
+                if (e.multiply(amountBI).compareTo(limitBI) > 0) {
+                    oversized = true;
+                    break;
+                }
+            }
+        }
 
         long perBatch;
         if (!oversized) {
@@ -178,7 +196,7 @@ public final class RequirementCalculator {
         } else if (cached.truncated) {
             perBatch = 1; // 调用方会拒绝；这里给最保守值
         } else {
-            perBatch = maxSafeBatchOf(perUnit, amount, safeLimit);
+            perBatch = maxSafeBatchOf(cached, amount, safeLimit);
         }
         return new Analysis(oversized, cached.truncated, perBatch, needs, perUnit);
     }
@@ -211,19 +229,39 @@ public final class RequirementCalculator {
         BigInteger amountBI = BigInteger.valueOf(amount);
 
         var used = new appeng.api.stacks.KeyCounter();
-        // 只放叶子材料（无配方/外部提供）的<b>总需求</b>：中间产物（奇异点等）由 CPU
-        // 按 patternTimes 执行样板合成，不能出现在 usedItems——否则原版
-        // tryExtractInitialItems 尝试从网络提取中间物 → 无库存 → MISSING_INGREDIENT。
-        // 2026-08-27 19:30 修复：此前用「缺口=总需求−库存」，用户无限模式库存巨大 →
-        // gap=0 → usedItems 空 → tryExtractInitialItems 无事可做 → CPU inventory 空
-        // → executeCrafting 所有 task 提取失败（1x提取 null，日志实锤）→ 订单卡死。
-        // 原版语义：usedItems = 需从网络提取注入 CPU inventory 的初始材料（叶子总需求），
-        // 库存不够时 tryExtractInitialItems 自然报 MISSING_INGREDIENT（正确缺料行为）。
+        var storage = grid.getStorageService().getInventory();
         for (var e : cached.perUnitLeafNeeds.entrySet()) {
+            AEKey leafKey = e.getKey();
             BigInteger need = e.getValue().multiply(amountBI);
-            long needLong = need.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
-            if (needLong > 0) {
-                used.add(e.getKey(), needLong);
+            long remaining = need.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
+            if (remaining <= 0) {
+                continue;
+            }
+            List<AEKey> alts = cached.leafAlternatives.get(leafKey);
+            if (alts != null && alts.size() > 1 && storage != null) {
+                for (AEKey alt : alts) {
+                    if (remaining <= 0) {
+                        break;
+                    }
+                    long alreadyClaimed = used.get(alt);
+                    long query;
+                    try {
+                        query = Math.addExact(alreadyClaimed, remaining);
+                    } catch (ArithmeticException overflow) {
+                        query = Long.MAX_VALUE;
+                    }
+                    long avail = storage.extract(alt, query,
+                            appeng.api.config.Actionable.SIMULATE,
+                            appeng.api.networking.security.IActionSource.empty());
+                    long take = Math.min(remaining, Math.max(0L, avail - alreadyClaimed));
+                    if (take > 0) {
+                        used.add(alt, take);
+                        remaining -= take;
+                    }
+                }
+            }
+            if (remaining > 0) {
+                used.add(leafKey, remaining);
             }
         }
         Map<appeng.api.crafting.IPatternDetails, Long> patternTimes = new HashMap<>();
@@ -233,27 +271,48 @@ public final class RequirementCalculator {
                     .min(BigInteger.valueOf(Long.MAX_VALUE)).longValue());
         }
 
+        long planBytes = computePlanBytes(cached.perUnit, amountBI, patternTimes.size());
         return new appeng.crafting.CraftingPlan(
                 new appeng.api.stacks.GenericStack(what, amount),
-                Long.MAX_VALUE,   // bytes（集成 CPU 无限存储；原版 CPU 也接受哨兵）
+                planBytes,
                 false,            // simulation
                 false,            // multiplePaths
-                used,             // usedItems（缺口 = 总需求 - 库存）
+                used,             // usedItems
                 new appeng.api.stacks.KeyCounter(), // emittedItems
                 new appeng.api.stacks.KeyCounter(), // missingItems
                 patternTimes);
     }
 
-    /** 由每单位需求反推单批安全产物量（瓶颈材料 = 需求最大的那个）。 */
-    private static long maxSafeBatchOf(Map<AEKey, BigInteger> perUnit, long amount, long safeLimit) {
+    static long computePlanBytes(Map<AEKey, BigInteger> perUnit, BigInteger amountBI, int patternCount) {
+        BigInteger bytesBI = BigInteger.ZERO;
+        for (var e : perUnit.entrySet()) {
+            int apb = Math.max(1, e.getKey().getType().getAmountPerByte());
+            BigInteger scaled = e.getValue().multiply(amountBI);
+            BigInteger apbBI = BigInteger.valueOf(apb);
+            bytesBI = bytesBI.add(scaled.add(apbBI.subtract(BigInteger.ONE)).divide(apbBI));
+        }
+        bytesBI = bytesBI.add(BigInteger.valueOf(patternCount).multiply(BigInteger.valueOf(8L)));
+        return Math.max(1L, bytesBI.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue());
+    }
+
+    /** 由每单位需求与样板执行次数反推单批安全产物量。 */
+    private static long maxSafeBatchOf(CachedNeeds cached, long amount, long safeLimit) {
         BigInteger perBatch = BigInteger.valueOf(amount);
         BigInteger limitBI = BigInteger.valueOf(safeLimit);
-        for (var e : perUnit.entrySet()) {
-            BigInteger perUnitNeed = e.getValue();
+        for (var perUnitNeed : cached.perUnit.values()) {
             if (perUnitNeed.signum() <= 0) {
                 continue;
             }
             BigInteger maxBatch = limitBI.divide(perUnitNeed);
+            if (maxBatch.compareTo(perBatch) < 0) {
+                perBatch = maxBatch;
+            }
+        }
+        for (var perUnitTimes : cached.perUnitPatternTimes.values()) {
+            if (perUnitTimes.signum() <= 0) {
+                continue;
+            }
+            BigInteger maxBatch = limitBI.divide(perUnitTimes);
             if (maxBatch.compareTo(perBatch) < 0) {
                 perBatch = maxBatch;
             }
@@ -265,39 +324,45 @@ public final class RequirementCalculator {
         return Math.max(1, Math.min(batch, amount));
     }
 
-    /** 取（或算）某物品的每单位需求缓存条目。 */
+    /** 取（或算）某物品的每单位需求缓存条目（线程安全）。 */
     private static CachedNeeds cachedPerUnit(IGrid grid, AEKey what) {
-        GridCache cache = CACHES.get(grid);
-        if (cache == null) {
-            cache = new GridCache();
-            CACHES.put(grid, cache);
+        GridCache cache;
+        synchronized (CACHES) {
+            cache = CACHES.get(grid);
+            if (cache == null) {
+                cache = new GridCache();
+                CACHES.put(grid, cache);
+            }
         }
-        CachedNeeds entry = cache.entries.get(what);
-        if (entry == null) {
-            entry = computePerUnit(grid, what);
-            cache.entries.put(what, entry);
-            return entry;
+        synchronized (cache) {
+            CachedNeeds entry = cache.entries.get(what);
+            if (entry == null) {
+                entry = computePerUnit(grid, what);
+                cache.entries.put(what, entry);
+                return entry;
+            }
+            if (entry.skipValidation > 0) {
+                entry.skipValidation--;
+                return entry; // 钉住期：跳过校验，用缓存值
+            }
+            if (isValid(grid, entry)) {
+                entry.invalidations = 0;
+                return entry;
+            }
+            int nextInvalidations = entry.invalidations + 1;
+            CachedNeeds fresh = computePerUnit(grid, what);
+            if (nextInvalidations >= PIN_AFTER_INVALIDATIONS) {
+                fresh.skipValidation = PIN_QUERY_BUDGET;
+                fresh.invalidations = 0;
+                com.ae2addon.AE2Addon.LOGGER.warn(
+                        "[ae2addon] 配方缓存连续失效 {} 次，短暂钉住 {}（疑似配方列表抖动）",
+                        nextInvalidations, what);
+            } else {
+                fresh.invalidations = nextInvalidations;
+            }
+            cache.entries.put(what, fresh);
+            return fresh;
         }
-        if (entry.skipValidation > 0) {
-            entry.skipValidation--;
-            return entry; // 钉住期：跳过校验，用缓存值
-        }
-        if (isValid(grid, entry)) {
-            entry.invalidations = 0;
-            return entry;
-        }
-        if (++entry.invalidations >= PIN_AFTER_INVALIDATIONS) {
-            // 连续失效：疑似 AE2 每次调用都返回新列表实例（内容没变），
-            // 短暂钉住避免每次查询都重算整个配方树。
-            entry.skipValidation = PIN_QUERY_BUDGET;
-            com.ae2addon.AE2Addon.LOGGER.warn(
-                    "[ae2addon] 配方缓存连续失效 {} 次，短暂钉住 {}（疑似配方列表抖动）",
-                    entry.invalidations, what);
-            return entry;
-        }
-        CachedNeeds fresh = computePerUnit(grid, what);
-        cache.entries.put(what, fresh);
-        return fresh;
     }
 
     /** 懒失效校验：快照里每个物品的配方列表是否还是原来的（先比实例，再比内容）。 */
@@ -327,6 +392,7 @@ public final class RequirementCalculator {
         Map<AEKey, BigInteger> needs = new HashMap<>();
         Map<IPatternDetails, BigInteger> patternTimes = new HashMap<>();
         Map<AEKey, BigInteger> leafNeeds = new HashMap<>();
+        Map<AEKey, List<AEKey>> leafAlternatives = new HashMap<>();
         Map<AEKey, Collection<IPatternDetails>> snapshots = new HashMap<>();
         int[] budget = {0};
         boolean[] truncated = {false};
@@ -342,7 +408,7 @@ public final class RequirementCalculator {
             }
         }
         expand(grid, what, BigInteger.ONE, new HashSet<>(), needs, patternTimes,
-                leafNeeds, snapshots, budget, truncated);
+                leafNeeds, leafAlternatives, snapshots, budget, truncated);
         if (CraftingCompat.debugLogs) {
             com.ae2addon.AE2Addon.LOGGER.info(
                     "[ae2addon][debug] 每单位需求 {}: {} 种材料, 截断={}",
@@ -358,7 +424,7 @@ public final class RequirementCalculator {
                         "[ae2addon][debug]   {} = {}", e.getKey(), e.getValue());
             }
         }
-        return new CachedNeeds(needs, patternTimes, leafNeeds, snapshots, truncated[0]);
+        return new CachedNeeds(needs, patternTimes, leafNeeds, leafAlternatives, snapshots, truncated[0]);
     }
 
     private static void expand(IGrid grid, AEKey key, BigInteger need,
@@ -366,6 +432,7 @@ public final class RequirementCalculator {
                                Map<AEKey, BigInteger> needs,
                                Map<IPatternDetails, BigInteger> patternTimes,
                                Map<AEKey, BigInteger> leafNeeds,
+                               Map<AEKey, List<AEKey>> leafAlternatives,
                                Map<AEKey, Collection<IPatternDetails>> snapshots,
                                int[] budget, boolean[] truncated) {
         if (++budget[0] > MAX_EXPANSIONS) {
@@ -413,6 +480,9 @@ public final class RequirementCalculator {
         IPatternDetails best = null;
         BigInteger bestCost = null;
         for (var pattern : patterns) {
+            if (outputAmount(pattern, key) <= 0) {
+                continue;
+            }
             if (isEmcPattern(pattern)) {
                 continue;
             }
@@ -426,8 +496,10 @@ public final class RequirementCalculator {
             }
         }
         if (best == null) {
-            // 全部被跳过（整条链都是 EMC/外部提供）：取消耗最小的兜底，需求照记
             for (var pattern : patterns) {
+                if (outputAmount(pattern, key) <= 0) {
+                    continue;
+                }
                 BigInteger cost = patternCost(pattern);
                 if (best == null || cost.compareTo(bestCost) < 0) {
                     bestCost = cost;
@@ -436,6 +508,7 @@ public final class RequirementCalculator {
             }
         }
         if (best == null) {
+            leafNeeds.merge(key, need, BigInteger::add);
             path.remove(key);
             return;
         }
@@ -455,6 +528,7 @@ public final class RequirementCalculator {
 
         long outAmount = outputAmount(best, key);
         if (outAmount <= 0) {
+            leafNeeds.merge(key, need, BigInteger::add);
             path.remove(key);
             return;
         }
@@ -474,21 +548,44 @@ public final class RequirementCalculator {
         for (var input : best.getInputs()) {
             var possible = input.getPossibleInputs();
             GenericStack chosen = null;
+            boolean chosenCraftable = false;
+            java.util.List<AEKey> equalAlts = new java.util.ArrayList<>();
             for (var candidate : possible) {
                 if (candidate == null || candidate.what() == null) {
                     continue;
                 }
+                boolean craftable = !isEmcKey(candidate.what())
+                        && !service.getCraftingFor(candidate.what()).isEmpty();
                 if (chosen == null || candidate.amount() > chosen.amount()) {
                     chosen = candidate;
+                    chosenCraftable = craftable;
+                    equalAlts.clear();
+                    equalAlts.add(candidate.what());
+                } else if (candidate.amount() == chosen.amount()) {
+                    if (!equalAlts.contains(candidate.what())) {
+                        equalAlts.add(candidate.what());
+                    }
+                    if (craftable && !chosenCraftable) {
+                        chosen = candidate;
+                        chosenCraftable = true;
+                    }
                 }
             }
             if (chosen == null) {
                 continue;
             }
+            if (equalAlts.size() > 1 && !chosenCraftable) {
+                var list = leafAlternatives.computeIfAbsent(chosen.what(), k -> new java.util.ArrayList<>());
+                for (AEKey alt : equalAlts) {
+                    if (!list.contains(alt)) {
+                        list.add(alt);
+                    }
+                }
+            }
             BigInteger perUnit = BigInteger.valueOf(chosen.amount())
                     .multiply(BigInteger.valueOf(Math.max(1, input.getMultiplier())));
             expand(grid, chosen.what(), times.multiply(perUnit),
-                    path, needs, patternTimes, leafNeeds, snapshots, budget, truncated);
+                    path, needs, patternTimes, leafNeeds, leafAlternatives, snapshots, budget, truncated);
         }
 
         path.remove(key);

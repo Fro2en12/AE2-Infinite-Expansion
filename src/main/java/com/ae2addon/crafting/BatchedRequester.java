@@ -16,8 +16,9 @@ import java.util.List;
  * 时，用它充当提交方，让原版 trySubmitJob 创建真实的 requester link——
  * 否则原版返回 successful(null)，队列无法跟踪批次完成/取消。
  * <p>
- * 产物路径不受影响：AE2 CPU 合成完成自动输出到 ME 网络，requester 的
- * insertCraftedItems 只是「请求方收货」的备选路径，这里返回 amount 表示接受。
+ * insertCraftedItems 必须返回 0：AE2 19 的 CraftingCpuLogic.insert 把返回值
+ * 当作「请求方已自行收走的量」，只把剩余量插入 ME 网络。返回 amount 会导致
+ * AE2 认为产物已全部被收走而丢弃 100% 最终产物。
  */
 public final class BatchedRequester implements ICraftingRequester {
 
@@ -39,19 +40,29 @@ public final class BatchedRequester implements ICraftingRequester {
 
     @Override
     public long insertCraftedItems(ICraftingLink link, AEKey what, long amount, Actionable mode) {
-        // 接受产物（CPU 已同步输出到 ME 网络，这里只是路径占位）
-        return amount;
+        // 返回 0：不截留产物，全部交由 AE2 插入 ME 网络存储
+        return 0L;
     }
 
     @Override
     public void jobStateChange(ICraftingLink link) {
-        // 状态变化：无需额外处理，队列通过 link.isDone()/isCanceled() 查询
+        if (link != null && (link.isDone() || link.isCanceled())) {
+            untrackLink(link);
+        }
     }
 
     public void trackLink(ICraftingLink link) {
         if (link != null) {
             synchronized (links) {
                 links.add(link);
+            }
+        }
+    }
+
+    public void untrackLink(ICraftingLink link) {
+        if (link != null) {
+            synchronized (links) {
+                links.remove(link);
             }
         }
     }

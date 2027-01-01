@@ -2,7 +2,8 @@ package com.ae2addon.mixin;
 
 import appeng.client.gui.AEBaseScreen;
 import appeng.client.gui.me.crafting.CraftConfirmScreen;
-import appeng.core.localization.LocalizationEnum;
+import appeng.core.localization.GuiText;
+import appeng.core.localization.Tooltips;
 import com.ae2addon.AE2Addon;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
@@ -16,15 +17,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.lang.reflect.Method;
 
 /**
- * 合成确认界面（下单时的 CPU01/02 选择）显示：
- * 集成 CPU 的「无限存储 / 拉满并行」默认渲染 ∞；config cpuDisplayBytes /
- * cpuDisplayThreads 填了具体值则显示具体值（2026-09-03 上游同步，v1.2.2→main CPU 显示层）。
- * <p>
- * 双保险：
- * 1. @Redirect GuiText.ConfirmCraftCpuStatus.text(...) 调用（LocalizationEnum 接口方法），
- *    参数携带哨兵值时替换为 config 显示值/∞。
- * 2. @Inject updateBeforeRender RETURN 后反射调用 setTextContent 强制覆盖 cpu_status，
- *    防止其他 mod（如 ExtendedAE Plus）的 mixin 干扰显示。
+ * 合成确认界面显示：集成 CPU 的哨兵值渲染为 ∞（或 config 覆盖文本/数值），
+ * 仅对非模拟、有效 CPU 状态生效，不覆盖缺料警告（PartialPlan）。
  */
 @Mixin(value = CraftConfirmScreen.class, remap = false)
 public abstract class CraftConfirmScreenMixin {
@@ -32,57 +26,63 @@ public abstract class CraftConfirmScreenMixin {
     @Unique
     private static Method ae2addon$setTextContentMethod;
 
-    /** config 存储显示值：MAX → 无限哨兵；填具体值 → 该值。 */
     @Unique
     private static long ae2addon$dispBytes() {
         return com.ae2addon.config.AE2AddonConfig.cpuDisplayBytes();
     }
 
-    /** config 并行显示值：0（拉满）→ MAX-1 哨兵；填 N → N。 */
     @Unique
     private static int ae2addon$dispThreads() {
         return com.ae2addon.config.AE2AddonConfig.cpuDisplayThreads();
     }
 
-    /** 状态行组件：存储段 + 并行段（文本覆盖 > ∞/数值）。 */
     @Unique
-    private static MutableComponent ae2addon$statusComponent() {
-        long bytes = ae2addon$dispBytes();
-        int threads = ae2addon$dispThreads();
-        String bytesText = com.ae2addon.config.AE2AddonConfig.cpuStorageText();
-        String threadsText = com.ae2addon.config.AE2AddonConfig.cpuThreadsText();
-        Component bytesPart = !bytesText.isEmpty()
-                ? Component.literal(bytesText)
-                : bytes == Long.MAX_VALUE
-                        ? Component.literal("∞")
-                        : appeng.core.localization.Tooltips.ofBytes(bytes);
-        Component threadsPart = !threadsText.isEmpty()
-                ? Component.literal(threadsText)
-                : threads == Integer.MAX_VALUE - 1
-                        ? Component.literal("∞")
-                        : Component.literal(String.valueOf(threads));
+    private static MutableComponent ae2addon$statusComponent(long actualBytes, int actualCoProcessors) {
+        Component bytesPart;
+        if (actualBytes == Long.MAX_VALUE) {
+            long bytes = ae2addon$dispBytes();
+            String bytesText = com.ae2addon.config.AE2AddonConfig.cpuStorageText();
+            bytesPart = !bytesText.isEmpty()
+                    ? Component.literal(bytesText)
+                    : bytes == Long.MAX_VALUE
+                            ? Component.literal("∞")
+                            : Tooltips.ofBytes(bytes);
+        } else {
+            bytesPart = Tooltips.ofBytes(actualBytes);
+        }
+
+        Component threadsPart;
+        if (actualCoProcessors == Integer.MAX_VALUE - 1) {
+            int threads = ae2addon$dispThreads();
+            String threadsText = com.ae2addon.config.AE2AddonConfig.cpuThreadsText();
+            threadsPart = !threadsText.isEmpty()
+                    ? Component.literal(threadsText)
+                    : threads == Integer.MAX_VALUE - 1
+                            ? Component.literal("∞")
+                            : Component.literal(String.valueOf(threads));
+        } else {
+            threadsPart = Component.literal(String.valueOf(Math.max(0, actualCoProcessors)));
+        }
+
         return Component.translatable("gui.ae2addon.cpu.status", bytesPart, threadsPart);
     }
 
     @Redirect(method = "updateBeforeRender",
             at = @At(value = "INVOKE",
-                    target = "Lappeng/core/localization/LocalizationEnum;"
+                    target = "Lappeng/core/localization/GuiText;"
                             + "text([Ljava/lang/Object;)"
                             + "Lnet/minecraft/network/chat/MutableComponent;"),
             require = 0)
-    private MutableComponent ae2addon$infiniteConfirmStatus(
-            LocalizationEnum instance, Object[] args) {
-        boolean hasSentinel = false;
-        if (args != null && args.length >= 2) {
-            hasSentinel = (args[0] instanceof Long storage && storage == Long.MAX_VALUE)
-                    || (args[1] instanceof Integer processors
-                            && processors == Integer.MAX_VALUE - 1);
-        }
-        if (!hasSentinel) {
+    private MutableComponent ae2addon$infiniteConfirmStatus(GuiText instance, Object[] args) {
+        if (instance != GuiText.ConfirmCraftCpuStatus || args == null || args.length < 2) {
             return instance.text(args);
         }
-        // 哨兵（集成 CPU 真实无限）：按 config 显示值渲染
-        return ae2addon$statusComponent();
+        long storage = args[0] instanceof Long l ? l : 0L;
+        int processors = args[1] instanceof Integer i ? i : 0;
+        if (storage != Long.MAX_VALUE && processors != Integer.MAX_VALUE - 1) {
+            return instance.text(args);
+        }
+        return ae2addon$statusComponent(storage, processors);
     }
 
     @Inject(method = "updateBeforeRender", at = @At("RETURN"), require = 0)
@@ -91,8 +91,13 @@ public abstract class CraftConfirmScreenMixin {
         if (menu == null) {
             return;
         }
-        if (menu.getCpuAvailableBytes() != Long.MAX_VALUE
-                && menu.getCpuCoProcessors() != Integer.MAX_VALUE - 1) {
+        var plan = menu.getPlan();
+        if (plan == null || plan.isSimulation() || menu.hasNoCPU()) {
+            return;
+        }
+        long bytes = menu.getCpuAvailableBytes();
+        int coProcessors = menu.getCpuCoProcessors();
+        if (bytes != Long.MAX_VALUE && coProcessors != Integer.MAX_VALUE - 1) {
             return;
         }
         try {
@@ -104,7 +109,7 @@ public abstract class CraftConfirmScreenMixin {
                 method.setAccessible(true);
                 ae2addon$setTextContentMethod = method;
             }
-            method.invoke(screen, "cpu_status", ae2addon$statusComponent());
+            method.invoke(screen, "cpu_status", ae2addon$statusComponent(bytes, coProcessors));
         } catch (ReflectiveOperationException | RuntimeException exception) {
             AE2Addon.LOGGER.warn("[ae2addon] 强制覆盖 cpu_status 失败", exception);
         }

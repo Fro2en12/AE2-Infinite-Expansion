@@ -53,7 +53,7 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
      * 串行建立（每批占掉 lane 后下 tick 才补 1 个），sensei 实测「线程创建速度
      * 1线程/t」批次推进极慢。主簇空闲时回收全部空闲 lane，不空转。
      */
-    private static volatile int IDLE_LANE_TARGET = com.ae2addon.config.AE2AddonConfig.idleLaneTarget();
+    private static volatile int IDLE_LANE_TARGET = 16;
 
     /** 配置热加载时由 AE2AddonConfig 调用（更新空闲 lane 池大小）。 */
     public static void applyConfig() {

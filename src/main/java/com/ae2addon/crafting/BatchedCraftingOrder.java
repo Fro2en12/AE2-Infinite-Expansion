@@ -54,7 +54,7 @@ public final class BatchedCraftingOrder {
     public static final long OVERFLOW_THRESHOLD = Long.MAX_VALUE;
 
     /** 单个巨型订单的最大批次数（config maxBatchCount 热加载，防呆：超出则拒绝，避免天文数字批次） */
-    private static volatile int MAX_BATCH_COUNT = com.ae2addon.config.AE2AddonConfig.maxBatchCount();
+    private static volatile int MAX_BATCH_COUNT = 1_000_000;
 
     /**
      * 并行度：同时执行的批次数（config maxConcurrent，0 = 无限制全发）。
@@ -62,7 +62,7 @@ public final class BatchedCraftingOrder {
      * link canceled 的 lane 强制 cancelJob + 回收），全发不再泄漏；
      * 21:17 改为 config 可配（maxConcurrent=0 无限制）。接受主线程 tick 开销。
      */
-    public static volatile int MAX_CONCURRENT = com.ae2addon.config.AE2AddonConfig.maxConcurrent();
+    public static volatile int MAX_CONCURRENT = Integer.MAX_VALUE;
 
     /** 配置热加载时由 AE2AddonConfig 调用（更新并行度/批数上限）。 */
     public static void applyConfig() {
@@ -92,6 +92,7 @@ public final class BatchedCraftingOrder {
     private final AEKey what;
     private final long totalAmount;
     private final ICraftingRequester requester;
+    private BatchedRequester fallbackRequester;
     private final IActionSource source;
     private final List<Long> batchAmounts;
     private final List<BatchProgress> running = new ArrayList<>();
@@ -161,8 +162,19 @@ public final class BatchedCraftingOrder {
         return this.grid == target;
     }
 
+    private static long computeBatchCount(long total, long perBatch) {
+        if (total <= 0 || perBatch <= 0) {
+            return -1L;
+        }
+        return (total - 1L) / perBatch + 1L;
+    }
+
     private static List<Long> splitBatches(long total, long perBatch) {
-        List<Long> batches = new ArrayList<>();
+        long count = computeBatchCount(total, perBatch);
+        if (count <= 0 || count > MAX_BATCH_COUNT) {
+            return List.of();
+        }
+        List<Long> batches = new ArrayList<>((int) count);
         long remaining = total;
         while (remaining > 0) {
             long batch = Math.min(perBatch, remaining);
@@ -185,6 +197,10 @@ public final class BatchedCraftingOrder {
     public static BatchedCraftingOrder restore(
             com.ae2addon.data.MegaOrderSavedData.OrderSnapshot snapshot,
             ServerLevel level) {
+        long batchCount = computeBatchCount(snapshot.totalAmount, snapshot.perBatch);
+        if (batchCount <= 0 || batchCount > MAX_BATCH_COUNT) {
+            return null;
+        }
         List<Long> batches = splitBatches(snapshot.totalAmount, snapshot.perBatch);
         if (batches.isEmpty()) {
             return null;
@@ -272,11 +288,15 @@ public final class BatchedCraftingOrder {
             return null;
         }
 
-        List<Long> batches = splitBatches(finalOutput.amount(), perBatch);
-        if (batches.size() <= 1 || batches.size() > MAX_BATCH_COUNT) {
+        long batchCount = computeBatchCount(finalOutput.amount(), perBatch);
+        if (batchCount <= 1 || batchCount > MAX_BATCH_COUNT) {
             com.ae2addon.AE2Addon.LOGGER.warn(
                     "[ae2addon] create: 批数异常无法拆批 what={} amount={} perBatch={} 批数={}",
-                    finalOutput.what(), finalOutput.amount(), perBatch, batches.size());
+                    finalOutput.what(), finalOutput.amount(), perBatch, batchCount);
+            return null;
+        }
+        List<Long> batches = splitBatches(finalOutput.amount(), perBatch);
+        if (batches.size() <= 1) {
             return null;
         }
 
@@ -333,11 +353,15 @@ public final class BatchedCraftingOrder {
                     finalOutput.what(), finalOutput.amount(), perBatch);
             return null;
         }
-        List<Long> batches = splitBatches(finalOutput.amount(), perBatch);
-        if (batches.size() <= 1 || batches.size() > MAX_BATCH_COUNT) {
+        long batchCount = computeBatchCount(finalOutput.amount(), perBatch);
+        if (batchCount <= 1 || batchCount > MAX_BATCH_COUNT) {
             com.ae2addon.AE2Addon.LOGGER.warn(
                     "[ae2addon] createFromGrid: 批数异常 what={} amount={} perBatch={} 批数={}",
-                    finalOutput.what(), finalOutput.amount(), perBatch, batches.size());
+                    finalOutput.what(), finalOutput.amount(), perBatch, batchCount);
+            return null;
+        }
+        List<Long> batches = splitBatches(finalOutput.amount(), perBatch);
+        if (batches.size() <= 1) {
             return null;
         }
         var order = new BatchedCraftingOrder(level, grid, grid.getPivot(), finalOutput.what(),
@@ -372,11 +396,15 @@ public final class BatchedCraftingOrder {
             return null;
         }
 
-        List<Long> batches = splitBatches(total, perBatch);
-        if (batches.size() <= 1 || batches.size() > MAX_BATCH_COUNT) {
+        long batchCount = computeBatchCount(total, perBatch);
+        if (batchCount <= 1 || batchCount > MAX_BATCH_COUNT) {
             com.ae2addon.AE2Addon.LOGGER.warn(
                     "[ae2addon] createFromContext: 批次数量异常 total={} perBatch={} 批数={}",
-                    total, perBatch, batches.size());
+                    total, perBatch, batchCount);
+            return null;
+        }
+        List<Long> batches = splitBatches(total, perBatch);
+        if (batches.size() <= 1) {
             return null;
         }
 
@@ -462,8 +490,15 @@ public final class BatchedCraftingOrder {
                             plan = copyPlan(cached);
                         }
                         // requester 为 null（玩家终端提交）时用虚拟请求方换取真实 link
-                        ICraftingRequester effectiveRequester = requester != null
-                                ? requester : new BatchedRequester(simNode, source);
+                        ICraftingRequester effectiveRequester;
+                        if (requester != null) {
+                            effectiveRequester = requester;
+                        } else {
+                            if (fallbackRequester == null) {
+                                fallbackRequester = new BatchedRequester(simNode, source);
+                            }
+                            effectiveRequester = fallbackRequester;
+                        }
                         ICraftingSubmitResult result = BatchedCraftingQueue.submitBypass(
                                 grid, plan, effectiveRequester, source);
                         if (result == null || !result.successful()) {
@@ -508,6 +543,9 @@ public final class BatchedCraftingOrder {
                             return false;
                         }
                         batch.link = result.link();
+                        if (effectiveRequester instanceof BatchedRequester br) {
+                            br.trackLink(batch.link);
+                        }
                         // 提交成功：CPU 不再持续忙，重置判死计时
                         busySinceTick = Long.MIN_VALUE;
                         if (CraftingCompat.debugLogs) {
@@ -534,6 +572,9 @@ public final class BatchedCraftingOrder {
                         return false;
                     }
                     if (batch.link.isDone()) {
+                        if (fallbackRequester != null) {
+                            fallbackRequester.untrackLink(batch.link);
+                        }
                         completedCount++;
                         iterator.remove();
                         if (CraftingCompat.debugLogs) {
@@ -740,11 +781,16 @@ public final class BatchedCraftingOrder {
 
     private void cancelRunning() {
         for (BatchProgress batch : running) {
-            if (batch.link != null && !batch.link.isDone() && !batch.link.isCanceled()) {
-                try {
-                    batch.link.cancel();
-                } catch (RuntimeException ignored) {
-                    // 链接已失效
+            if (batch.link != null) {
+                if (fallbackRequester != null) {
+                    fallbackRequester.untrackLink(batch.link);
+                }
+                if (!batch.link.isDone() && !batch.link.isCanceled()) {
+                    try {
+                        batch.link.cancel();
+                    } catch (RuntimeException ignored) {
+                        // 链接已失效
+                    }
                 }
             }
         }

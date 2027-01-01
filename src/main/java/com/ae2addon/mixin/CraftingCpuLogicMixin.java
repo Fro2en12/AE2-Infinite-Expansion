@@ -26,6 +26,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -89,9 +90,7 @@ public abstract class CraftingCpuLogicMixin {
      * 新 lane 无本地经验时继承共享经验（clamp 到 65536 起步），随后本地翻倍
      * 继续增长——所有 lane 快速收敛到一致吞吐。key = 产物 AEKey。
      */
-    @Unique
-    private static final java.util.Map<appeng.api.stacks.AEKey, Long>
-            ae2addon$sharedBatchExp = new java.util.concurrent.ConcurrentHashMap<>();
+    // 共享批量经验已迁移至 CraftingCompat.SHARED_BATCH_EXP（服务端停止时统一清理）
 
     /** 共享经验继承上限（config sharedExpCap 热加载，0=关闭共享）：防新 lane 直接继承天文 N 单次巨量 push */
     @Unique
@@ -283,6 +282,8 @@ public abstract class CraftingCpuLogicMixin {
      */
     @Unique
     private long ae2addon$batchPendingMultiplier = -1;
+    @Unique
+    private IPatternDetails ae2addon$batchPendingPattern;
 
     // 任务值反射
     @Unique
@@ -452,8 +453,9 @@ public abstract class CraftingCpuLogicMixin {
             require = 0)
     private boolean ae2addon$limitProviderIteration(Iterator<?> iterator) {
         com.ae2addon.crafting.CraftingCompat.timeSliceActive = true;
-        // 2026-09-09 上游同步 · 虚拟结算根产物 finishJob 后 job 已置 null：
-        // 终止 provider 迭代（同 limitTaskIteration 的理由）
+        if (ae2addon$pendingSettle != null && !ae2addon$pendingSettle.isEmpty()) {
+            ae2addon$flushPendingSettle();
+        }
         if (ae2addon$settleStopIteration) {
             ae2addon$settleStopIteration = false;
             return false;
@@ -465,6 +467,14 @@ public abstract class CraftingCpuLogicMixin {
             }
         }
         return iterator.hasNext();
+    }
+
+    @Inject(method = "executeCrafting", at = @At("RETURN"), require = 0)
+    private void ae2addon$flushPendingSettleOnReturn(CallbackInfoReturnable<Integer> cir) {
+        if (ae2addon$pendingSettle != null && !ae2addon$pendingSettle.isEmpty()) {
+            ae2addon$flushPendingSettle();
+        }
+        ae2addon$settleStopIteration = false;
     }
 
 
@@ -487,6 +497,13 @@ public abstract class CraftingCpuLogicMixin {
     private KeyCounter[] ae2addon$extractBatch(IPatternDetails patternDetails,
             ICraftingInventory inventory, Level level, KeyCounter expectedOutputs,
             KeyCounter expectedContainerItems) {
+        if (ae2addon$pendingSettle != null && !ae2addon$pendingSettle.isEmpty()) {
+            ae2addon$flushPendingSettle();
+        }
+        if (ae2addon$settleStopIteration || ae2addon$getJob() == null) {
+            ae2addon$settleStopIteration = false;
+            return null;
+        }
         // ── 同 tick 同 pattern 重复提取：直接返回缓存，幂等 ──
         // AE2 的 executeCrafting 同一 tick 会对同一任务调用两次 extractPatternInputs。
         // 第二次若走完整逻辑，开头 clearBatchContext 会清掉第一次的批量上下文，
@@ -524,12 +541,16 @@ public abstract class CraftingCpuLogicMixin {
             // 上次批量尝试没有任何 provider 接受 → 收敛批量 N（仅新 tick 首次提取时）
             if (ae2addon$batchPendingMultiplier > 1) {
                 long previous = ae2addon$batchPendingMultiplier;
+                IPatternDetails pendingPattern = ae2addon$batchPendingPattern;
                 ae2addon$batchPendingMultiplier = -1;
-                if (previous <= 2) {
-                    ae2addon$batchLocked.put(patternDetails, Boolean.TRUE);
-                    ae2addon$batchNext.put(patternDetails, 1L);
-                } else {
-                    ae2addon$batchNext.put(patternDetails, Math.max(1L, previous / 2));
+                ae2addon$batchPendingPattern = null;
+                if (pendingPattern != null) {
+                    if (previous <= 2) {
+                        ae2addon$batchLocked.put(pendingPattern, Boolean.TRUE);
+                        ae2addon$batchNext.put(pendingPattern, 1L);
+                    } else {
+                        ae2addon$batchNext.put(pendingPattern, Math.max(1L, previous / 2));
+                    }
                 }
             }
         }
@@ -658,6 +679,7 @@ public abstract class CraftingCpuLogicMixin {
             ae2addon$batchScaledPattern = scaled;
             ae2addon$batchMultiplier = n;
             ae2addon$batchPendingMultiplier = n;
+            ae2addon$batchPendingPattern = patternDetails;
             ae2addon$batchCachedInputs = batchInputs;
             // 保存 expected 快照，供同 tick 缓存命中时补回记账
             ae2addon$batchCachedOutputs = new KeyCounter();
@@ -969,6 +991,7 @@ public abstract class CraftingCpuLogicMixin {
             ae2addon$decrementTaskValue(patternDetails, ae2addon$batchMultiplier - 1);
             ae2addon$onBatchAccepted(patternDetails, ae2addon$batchMultiplier);
             ae2addon$batchPendingMultiplier = -1;
+            ae2addon$batchPendingPattern = null;
             ae2addon$clearBatchContext();
         } else {
             // 单个 provider 拒绝批量 ≠ 批量不可行（后续 provider 可能接受）。
@@ -1106,11 +1129,12 @@ public abstract class CraftingCpuLogicMixin {
             // 供下一轮 extract（滚雪球），flush 据此分流（上游 2026-09-06）
             ae2addon$pendingSettleSelfRef = ae2addon$isSelfReferentialPattern(patternDetails);
             if (n > 1) {
-                // 任务值补减 n−1（AE2 外层还会 −1，共 −n → 归零移除）；decrementTaskValue
-                // 自带 current<=amount 保护（归零交给 AE2），不重复清批量上下文——
-                // 同 tick 缓存提取二次 push 时仍需按同 N 结算（材料已按 N× 扣出）
                 ae2addon$decrementTaskValue(patternDetails, n - 1);
             }
+            // 虚拟结算已成功消耗本批材料，必须立即清空缓存上下文，防止同 tick 下一供应器命中缓存 0 消耗刷物
+            ae2addon$batchPendingMultiplier = -1;
+            ae2addon$batchPendingPattern = null;
+            ae2addon$clearBatchContext();
             if (CraftingCompat.debugLogs) {
                 AE2Addon.LOGGER.info(
                         "[ae2addon][settle] 虚拟结算: pattern={} N={} 产物{}种 → 待回收（外层记账后 insert）",
@@ -1154,37 +1178,40 @@ public abstract class CraftingCpuLogicMixin {
                 // finishJob。顺序关键（上游 2026-09-04 修复：先入网再账务会让 requester 把
                 // 刚入网的 root 提走——终端请求塞玩家背包、巨型量无处放 → 产物消失网络归零；
                 // sensei 语义：产物注入网络，requester 只是发起方）
-                logic.insert(key, amount, appeng.api.config.Actionable.MODULATE);
-                // ② 产物实体去向：
-                //    - 自指任务（模板复制类）：root 同时也是后续轮次的输入种子 →
-                //      回流 crafting storage（cluster inventory）滚雪球，不入网；
-                //      任务完成时原版把 inventory 富余自动退网络（上游 2026-09-06）
-                //    - 普通任务：root 物理入网（账务后：link 已完成，产物留在网络）
-                if (isRoot && networkStorage != null) {
-                    if (selfRef) {
+                long consumed = logic.insert(key, amount, appeng.api.config.Actionable.MODULATE);
+                long remainder = Math.max(0L, amount - consumed);
+                if (isRoot && remainder > 0) {
+                    boolean jobStillAlive = ae2addon$getJob() != null;
+                    if (selfRef && jobStillAlive) {
                         var inv = logic.getInventory();
                         if (inv != null) {
-                            inv.insert(key, amount,
+                            inv.insert(key, remainder,
                                     appeng.api.config.Actionable.MODULATE);
                             if (CraftingCompat.debugLogs) {
                                 AE2Addon.LOGGER.info(
                                         "[ae2addon][settle] 自指产物回流crafting storage: key={} 量={}（不入网，滚雪球）",
-                                        key, amount);
+                                        key, remainder);
                             }
                         }
-                    } else {
-                        // ⚠️ AE2 insert 返回「已插入量」（非剩余量）——上游 2026-09-04 20:40 修正误报
-                        long insertedAmt = networkStorage.insert(key, amount,
+                    } else if (networkStorage != null) {
+                        long insertedAmt = networkStorage.insert(key, remainder,
                                 appeng.api.config.Actionable.MODULATE, cluster.getSrc());
+                        long leftover = remainder - insertedAmt;
+                        if (leftover > 0) {
+                            var inv = logic.getInventory();
+                            if (inv != null) {
+                                inv.insert(key, leftover, appeng.api.config.Actionable.MODULATE);
+                            }
+                        }
                         if (CraftingCompat.debugLogs) {
                             AE2Addon.LOGGER.info(
-                                    "[ae2addon][settle] 物理入网(账务后): key={} 期望{} 实插{} root=true",
-                                    key, amount, insertedAmt);
+                                    "[ae2addon][settle] 物理入网(账务后): key={} 期望{} 实插{} 剩余留存={}",
+                                    key, remainder, insertedAmt, leftover);
                         }
-                        if (insertedAmt < amount && CraftingCompat.debugLogs) {
-                            AE2Addon.LOGGER.warn(
-                                    "[ae2addon][settle] 根产物入网部分失败: key={} 已插{} 期望{}（网络满？）",
-                                    key, insertedAmt, amount);
+                    } else {
+                        var inv = logic.getInventory();
+                        if (inv != null) {
+                            inv.insert(key, remainder, appeng.api.config.Actionable.MODULATE);
                         }
                     }
                 } else if (CraftingCompat.debugLogs && networkStorage != null) {
@@ -1357,7 +1384,7 @@ public abstract class CraftingCpuLogicMixin {
         }
         var key = ae2addon$patternKey(pattern);
         if (key != null) {
-            var exp = ae2addon$sharedBatchExp.get(key);
+            var exp = com.ae2addon.crafting.CraftingCompat.SHARED_BATCH_EXP.get(key);
             if (exp != null && exp > 1) {
                 return Math.min(exp, ae2addon$sharedExpCap());
             }
@@ -1410,7 +1437,7 @@ public abstract class CraftingCpuLogicMixin {
         if (multiplier > 1 && ae2addon$sharedExpCap() > 0) {
             var key = ae2addon$patternKey(pattern);
             if (key != null) {
-                ae2addon$sharedBatchExp.merge(key, multiplier, Math::max);
+                com.ae2addon.crafting.CraftingCompat.SHARED_BATCH_EXP.merge(key, multiplier, Math::max);
             }
         }
     }

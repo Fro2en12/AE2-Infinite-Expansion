@@ -106,7 +106,6 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
         }, Component.translatable("gui.ae2addon.cpu.title"));
         serverPlayer.openMenu(provider, buffer -> {
             MenuLocators.writeToPacket(buffer, locator);
-            buffer.writeBoolean(returnedFromSubScreen);
         });
         return true;
     }
@@ -137,6 +136,9 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
      * 服务端处理：setCPU 到目标 lane，原版状态同步机制会自动刷新任务列表。
      */
     private void selectLaneServer(int index) {
+        if (!stillValid(getPlayer())) {
+            return;
+        }
         var owner = com.ae2addon.block.IntegratedCPURegistry.ownerOf(core.getCluster());
         if (owner == null) {
             return;
@@ -151,8 +153,21 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
     /**
      * 服务端处理：取消巨型订单（按订单面板索引）。
      */
+    private appeng.api.networking.IGrid currentGrid() {
+        try {
+            if (core != null && core.getMainNode() != null && core.getMainNode().getNode() != null) {
+                return core.getMainNode().getNode().getGrid();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return null;
+    }
+
     private void cancelOrderServer(int index) {
-        com.ae2addon.crafting.BatchedCraftingQueue.cancelOrder(index);
+        if (!stillValid(getPlayer())) {
+            return;
+        }
+        com.ae2addon.crafting.BatchedCraftingQueue.cancelOrder(currentGrid(), index);
     }
 
     @Override
@@ -211,15 +226,7 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
     /** 构建订单描述列表并发送（变化检测节流）。按当前集成 CPU 所属网格过滤（2026-08-27：
      *  不同网络的 CPU 终端不应显示同一巨型订单——此前全局列表导致所有 CPU 同步显示）。 */
     private void syncOrders() {
-        appeng.api.networking.IGrid myGrid = null;
-        try {
-            if (core != null && core.getMainNode() != null && core.getMainNode().getNode() != null) {
-                myGrid = core.getMainNode().getNode().getGrid();
-            }
-        } catch (RuntimeException ignored) {
-            // 网格未就绪：myGrid=null → 显示全部（兼容旧行为）
-        }
-        var orderList = com.ae2addon.crafting.BatchedCraftingQueue.getOrders(myGrid);
+        var orderList = com.ae2addon.crafting.BatchedCraftingQueue.getOrders(currentGrid());
         var descs = new java.util.ArrayList<String>(orderList.size());
         for (var order : orderList) {
             descs.add(describeOrder(order));
@@ -313,7 +320,7 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
                     }
                 }
                 // 注意：不带百分比——进度每 tick 变化会导致 LaneListPacket 节流失效
-                desc = Component.translatable("gui.ae2addon.cpu.lane.working", name, itemName);
+                desc = Component.translatable("gui.ae2addon.cpu.lane.working_item", name, itemName);
             }
         }
         return Component.Serializer.toJson(desc, registryAccess());

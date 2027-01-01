@@ -1,5 +1,13 @@
 package com.ae2addon.crafting;
 
+import appeng.api.networking.crafting.ICraftingPlan;
+import appeng.api.stacks.AEKey;
+
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
 /**
  * 与整合包/其他 mod 的兼容性状态中心（独立于 mixin 类的普通类）。
  * <p>
@@ -13,10 +21,6 @@ public final class CraftingCompat {
 
     private CraftingCompat() {}
 
-    /**
-     * 热路径调试日志开关（config debugLogs 初始值，可在游戏内命令切换；
-     * 配置热加载会同步覆盖）：高频日志全量打开会拖慢服务端，排查时才开启。
-     */
     /**
      * ⚠️ 本类的静态字段**不得**在静态初始化器里读 AE2AddonConfig（2026-09-20 崩溃修复）：
      * mixin 插件 AE2AddonMixinPlugin.shouldApplyMixin 在「配置尚未加载」的启动极早期就会触碰
@@ -41,11 +45,18 @@ public final class CraftingCompat {
     private static long dispatchBudgetTick = Long.MIN_VALUE;
     private static int dispatchUsed;
 
+    /** 批量经验共享：按产物 AEKey 记录已成功翻倍到的 N（服务端停止时清空防跨存档泄漏）。 */
+    public static final Map<AEKey, Long> SHARED_BATCH_EXP = new ConcurrentHashMap<>();
+
+    /** 超限订单上下文缓存（IdentityHashMap，服务端停止时清空防跨存档泄漏）。 */
+    public static final Map<ICraftingPlan, Object[]> DEFERRED_CONTEXTS =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+
     /** push 成功时调用；返回 false = 本 tick 共享预算已耗尽（拒绝本次 push）。 */
     public static boolean tryConsumeDispatch() {
         int budget = dispatchBudgetPerTick;
         if (budget <= 0) {
-            return true; // 不限制（旧行为）
+            return true;
         }
         long tick = appeng.hooks.ticking.TickHandler.instance().getCurrentTick();
         if (tick != dispatchBudgetTick) {
@@ -83,23 +94,22 @@ public final class CraftingCompat {
         cheapOrderAmount = com.ae2addon.config.AE2AddonConfig.cheapOrderAmount();
     }
 
+    /** 服务端停止时清理所有跨存档静态状态。 */
+    public static void clearServerState() {
+        SHARED_BATCH_EXP.clear();
+        DEFERRED_CONTEXTS.clear();
+        dispatchBudgetTick = Long.MIN_VALUE;
+        dispatchUsed = 0;
+        currentPushingCluster = null;
+    }
+
     /**
-     * 时间片限流是否已注入生效（由 CraftingCpuLogicMixin 的限流重定向置位）。
-     * <p>
-     * 供 {@link com.ae2addon.block.IntegratedCPUBE#getAcceleratorThreads()} 查询：
-     * 若未生效（mixin 注入被其他 mod 干扰 / AE2 版本不兼容），线程数回退保守值，
-     * 避免无时间片保护的高线程单 tick 循环爆炸（gtlcore/gtocore 共存场景）。
+     * 时间片限流是否已注入生效（由 CraftingCpuLogicMixin / AE2AddonMixinPlugin.postApply 置位）。
      */
     public static volatile boolean timeSliceActive;
 
     /**
-     * 当前正在执行 pushPattern 推送的 CPU 簇（CraftingCPUCluster，Object 引用避免
-     * 耦合）。由 CraftingCpuLogicMixin.pushBatch 在调用 provider.pushPattern 前后置位/清空；
-     * 无限接口（InfiniteInterfaceBE）的 pushPattern 据此记录「哪个簇推了什么」，
-     * 供任务取消时回退材料（2026-08-28 sensei 需求）。
-     * <p>
-     * MC 服务端单线程，普通 static 即可；非本 mod CPU（如 AE2-VM）的推送不置位
-     * → 不参与回退跟踪（可接受的边界）。
+     * 当前正在执行 pushPattern 推送的 CPU 簇（CraftingCPUCluster，Object 引用避免耦合）。
      */
     public static volatile Object currentPushingCluster;
 }
