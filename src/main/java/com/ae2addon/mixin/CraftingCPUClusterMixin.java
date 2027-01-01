@@ -1,14 +1,15 @@
 package com.ae2addon.mixin;
 
+import appeng.blockentity.crafting.CraftingBlockEntity;
 import appeng.me.cluster.implementations.CraftingCPUCluster;
 import com.ae2addon.AE2Addon;
 import com.ae2addon.block.IntegratedCPUBE;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyConstant;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
@@ -26,15 +27,23 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * 并以 priority=1200 抢占同一常量，本 MIXIN 即为上游演进版的 NeoForge 1.21.1 移植。
  */
 @Mixin(value = CraftingCPUCluster.class, remap = false, priority = 1200)
-public class CraftingCPUClusterMixin {
+public abstract class CraftingCPUClusterMixin {
 
-    @ModifyConstant(
+    @Shadow(remap = false)
+    private int accelerator;
+
+    @Inject(
             method = "addBlockEntity(Lappeng/blockentity/crafting/CraftingBlockEntity;)V",
-            constant = @Constant(intValue = 16),
+            at = @At("RETURN"),
             remap = false
     )
-    private int ae2addon$modifyMaxAcceleratorThreads(int original) {
-        return Integer.MAX_VALUE;
+    private void ae2addon$applyIntegratedCpuThreads(CraftingBlockEntity blockEntity, CallbackInfo ci) {
+        if (blockEntity instanceof IntegratedCPUBE cpu) {
+            int configured = cpu.getConfiguredAcceleratorThreads();
+            if (configured > 0) {
+                this.accelerator = configured;
+            }
+        }
     }
 
     @Inject(method = "getAvailableStorage", at = @At("HEAD"), cancellable = true, remap = false, require = 0)

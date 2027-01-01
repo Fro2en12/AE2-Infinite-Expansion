@@ -82,16 +82,31 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
         super.setRemoved();
     }
 
-    public boolean isFormed() {
-        return formed;
-    }
-
     public void setFormed(boolean formed) {
         this.formed = formed;
+        if (this.level != null && !this.level.isClientSide) {
+            this.onGridConnectableSidesChanged();
+            this.updateMultiBlock(this.worldPosition);
+            this.updateSubType(true);
+            this.level.invalidateCapabilities(this.worldPosition);
+            this.level.updateNeighborsAt(this.worldPosition, this.getBlockState().getBlock());
+            this.markForUpdate();
+        }
         if (formed) {
             ensureOneIdleCpu();
         }
         setChanged();
+    }
+
+    @Override
+    public boolean isFormed() {
+        if (isClientSide()) {
+            return this.formed || (getBlockState().hasProperty(
+                    appeng.block.crafting.AbstractCraftingUnitBlock.FORMED)
+                    && getBlockState().getValue(
+                            appeng.block.crafting.AbstractCraftingUnitBlock.FORMED));
+        }
+        return this.formed;
     }
 
     /**
@@ -127,15 +142,18 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
      */
     @Override
     public int getAcceleratorThreads() {
+        // 返回安全值（<= 16）：避免触发 AE2 或其他模组（extendedae_plus/bigger_ae2）的上限异常。
+        // 真实配置线程数由 CraftingCPUClusterMixin 在 addBlockEntity 返回后写入。
+        return (formed && hasCoProcessing) ? 1 : 0;
+    }
+
+    public int getConfiguredAcceleratorThreads() {
         if (!formed || !hasCoProcessing) {
             return 0;
         }
         if (!com.ae2addon.crafting.CraftingCompat.timeSliceActive) {
             return 16;
         }
-        // config cpuDisplayThreads（0 = Integer.MAX_VALUE-1 拉满）：
-        // 账面并行度显示值；CraftingCpuLogicMixin 的时间片限流接管真实执行，
-        // 单 tick 实际只跑预算内的工作量，不会爆炸。
         return com.ae2addon.config.AE2AddonConfig.cpuDisplayThreads();
     }
 
@@ -357,7 +375,27 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
 
     @Override
     public AECableType getCableConnectionType(Direction dir) {
-        return formed ? super.getCableConnectionType(dir) : AECableType.NONE;
+        return isFormed() ? super.getCableConnectionType(dir) : AECableType.NONE;
+    }
+
+    @Override
+    protected void writeToStream(net.minecraft.network.RegistryFriendlyByteBuf data) {
+        super.writeToStream(data);
+        data.writeBoolean(this.formed);
+        data.writeBoolean(this.hasCoProcessing);
+    }
+
+    @Override
+    protected boolean readFromStream(net.minecraft.network.RegistryFriendlyByteBuf data) {
+        boolean changed = super.readFromStream(data);
+        boolean newFormed = data.readBoolean();
+        boolean newHasCo = data.readBoolean();
+        if (this.formed != newFormed || this.hasCoProcessing != newHasCo) {
+            this.formed = newFormed;
+            this.hasCoProcessing = newHasCo;
+            changed = true;
+        }
+        return changed;
     }
 
     @Override

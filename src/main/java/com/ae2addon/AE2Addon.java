@@ -56,9 +56,26 @@ public class AE2Addon {
         modEventBus.addListener(AE2Addon::registerPayloads);
 
         modEventBus.addListener((net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent event) ->
-                event.enqueueWork(() -> appeng.menu.MenuOpener.addOpener(
-                        ModMenuTypes.INTEGRATED_CPU.get(),
-                        com.ae2addon.gui.IntegratedCPUMenu::openMenu)));
+                event.enqueueWork(() -> {
+                    appeng.blockentity.AEBaseBlockEntity.registerBlockEntityItem(
+                            ModBlockEntities.INFINITE_CRAFTING_STORAGE.get(),
+                            ModItems.INFINITE_CRAFTING_STORAGE_ITEM.get());
+                    appeng.blockentity.AEBaseBlockEntity.registerBlockEntityItem(
+                            ModBlockEntities.INFINITE_CO_PROCESSING.get(),
+                            ModItems.INFINITE_CO_PROCESSING_ITEM.get());
+                    appeng.blockentity.AEBaseBlockEntity.registerBlockEntityItem(
+                            ModBlockEntities.INTEGRATED_CPU.get(),
+                            ModItems.INTEGRATED_CPU_ITEM.get());
+                    appeng.blockentity.AEBaseBlockEntity.registerBlockEntityItem(
+                            ModBlockEntities.INFINITE_INTERFACE.get(),
+                            ModItems.INFINITE_INTERFACE_ITEM.get());
+                    appeng.blockentity.AEBaseBlockEntity.registerBlockEntityItem(
+                            ModBlockEntities.ASSEMBLER_CORE.get(),
+                            ModItems.ASSEMBLER_CORE_ITEM.get());
+                    appeng.menu.MenuOpener.addOpener(
+                            ModMenuTypes.INTEGRATED_CPU.get(),
+                            com.ae2addon.gui.IntegratedCPUMenu::openMenu);
+                }));
 
         if (FMLEnvironment.dist.isClient()) {
             com.ae2addon.init.ClientSetup.init(modContainer);
@@ -111,6 +128,18 @@ public class AE2Addon {
 
     private static void onRegisterCapabilities(
             final net.neoforged.neoforge.capabilities.RegisterCapabilitiesEvent event) {
+        // NeoForge 1.21.1: AE2 GridHelper.getNodeHost 只查询 IN_WORLD_GRID_NODE_HOST 能力，
+        // 且 AE2 仅自动为自身 AEBlockEntities 注册；外部模组 BE 必须显式注册才能接入线缆/网络。
+        event.registerBlockEntity(appeng.api.AECapabilities.IN_WORLD_GRID_NODE_HOST,
+                ModBlockEntities.INFINITE_CRAFTING_STORAGE.get(), (be, ctx) -> be);
+        event.registerBlockEntity(appeng.api.AECapabilities.IN_WORLD_GRID_NODE_HOST,
+                ModBlockEntities.INFINITE_CO_PROCESSING.get(), (be, ctx) -> be);
+        event.registerBlockEntity(appeng.api.AECapabilities.IN_WORLD_GRID_NODE_HOST,
+                ModBlockEntities.INTEGRATED_CPU.get(), (be, ctx) -> be);
+        event.registerBlockEntity(appeng.api.AECapabilities.IN_WORLD_GRID_NODE_HOST,
+                ModBlockEntities.INFINITE_INTERFACE.get(), (be, ctx) -> be);
+        event.registerBlockEntity(appeng.api.AECapabilities.IN_WORLD_GRID_NODE_HOST,
+                ModBlockEntities.ASSEMBLER_CORE.get(), (be, ctx) -> be);
         event.registerBlockEntity(net.neoforged.neoforge.capabilities.Capabilities.ItemHandler.BLOCK,
                 ModBlockEntities.INFINITE_INTERFACE.get(),
                 (be, side) -> ((com.ae2addon.block.InfiniteInterfaceBE) be).getItemHandler(side));
