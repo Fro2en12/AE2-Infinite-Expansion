@@ -12,32 +12,24 @@ import java.util.List;
 /**
  * 量子分裂线程完整列表同步包（服务端 → 客户端）。
  */
-public record LaneListPacket(List<String> lanes, int laneCount, int activeJobs,
+public record LaneListPacket(CpuListPage page, List<String> lanes, int activeJobs,
                              boolean formed, int selectedLaneIndex) implements CustomPacketPayload {
-
-    private static final int MAX_LANES = 4096;
-    private static final int MAX_STR_LEN = 4096;
-
     public static final Type<LaneListPacket> TYPE = new Type<>(
             ResourceLocation.fromNamespaceAndPath("ae2addon", "lane_list"));
 
     public static final StreamCodec<FriendlyByteBuf, LaneListPacket> STREAM_CODEC = new StreamCodec<>() {
         @Override
         public LaneListPacket decode(FriendlyByteBuf buf) {
-            int size = buf.readVarInt();
-            if (size < 0 || size > MAX_LANES) {
-                throw new IllegalArgumentException("Invalid lane list size: " + size);
-            }
-            List<String> lanes = new ArrayList<>(size);
-            for (int i = 0; i < size; i++) lanes.add(buf.readUtf(MAX_STR_LEN));
-            return new LaneListPacket(lanes, buf.readVarInt(), buf.readVarInt(),
-                    buf.readBoolean(), buf.readVarInt());
+            var page = CpuListPage.read(buf);
+            List<String> lanes = new ArrayList<>(page.size());
+            for (int i = 0; i < page.size(); i++) lanes.add(buf.readUtf(CpuListPage.MAX_CHARS));
+            return new LaneListPacket(page, lanes, buf.readVarInt(), buf.readBoolean(), buf.readVarInt());
         }
+
         @Override
         public void encode(FriendlyByteBuf buf, LaneListPacket msg) {
-            buf.writeVarInt(msg.lanes.size());
-            for (String s : msg.lanes) buf.writeUtf(s, MAX_STR_LEN);
-            buf.writeVarInt(msg.laneCount);
+            msg.page.write(buf, msg.lanes.size());
+            for (String s : msg.lanes) buf.writeUtf(s, CpuListPage.MAX_CHARS);
             buf.writeVarInt(msg.activeJobs);
             buf.writeBoolean(msg.formed);
             buf.writeVarInt(msg.selectedLaneIndex);

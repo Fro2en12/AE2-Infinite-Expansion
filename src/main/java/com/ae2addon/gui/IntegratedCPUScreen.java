@@ -45,7 +45,9 @@ public class IntegratedCPUScreen extends CraftingCPUScreen<IntegratedCPUMenu> {
     private int orderScrollOffset;
     private boolean draggingOrderScrollbar = false;
     private final int[] laneRowY = new int[8];
-    private final int[] orderRowY = new int[64];
+    private final int[] orderRowY = new int[VISIBLE_ORDERS];
+    // 点击和上一帧绘制之间，网络可能已推送下一版列表。
+    private final java.util.UUID[] displayedOrders = new java.util.UUID[VISIBLE_ORDERS];
 
     private static boolean DIAG_CLICK_LOGGED;
 
@@ -81,6 +83,7 @@ public class IntegratedCPUScreen extends CraftingCPUScreen<IntegratedCPUMenu> {
 
     /** 巨型订单管理面板（线程面板左侧）：滚动窗口 + 滑条，点击行取消整个订单 */
     private void drawOrderPanel(GuiGraphics graphics) {
+        java.util.Arrays.fill(displayedOrders, null);
         var orders = menu.fullOrders;
         if (orders == null || orders.isEmpty()) {
             return;
@@ -109,7 +112,7 @@ public class IntegratedCPUScreen extends CraftingCPUScreen<IntegratedCPUMenu> {
                 y += ROW_HEIGHT;
                 continue;
             }
-            String raw = orders.get(index);
+            String raw = orders.get(index).description();
             if (raw == null || raw.isEmpty()) {
                 y += ROW_HEIGHT;
                 continue;
@@ -120,6 +123,7 @@ public class IntegratedCPUScreen extends CraftingCPUScreen<IntegratedCPUMenu> {
             } catch (Exception e) {
                 line = Component.literal(raw);
             }
+            displayedOrders[row] = orders.get(index).id();
             graphics.drawString(font, line, orderPanelX + 2, y, 0xFFFFFF, false);
             // 右侧取消按钮
             Component cancel = Component.translatable("gui.ae2addon.order.cancel");
@@ -268,7 +272,7 @@ public class IntegratedCPUScreen extends CraftingCPUScreen<IntegratedCPUMenu> {
                 if (isInOrderPanel(lx, ly) && hasShiftDown()) {
                     for (int r = 0; r < VISIBLE_ORDERS; r++) {
                         if (ly >= orderRowY[r] - 1 && ly < orderRowY[r] + ROW_HEIGHT - 1) {
-                            menu.cancelOrder(orderScrollOffset + r);
+                            menu.cancelOrder(displayedOrders[r]);
                             return true;
                         }
                     }

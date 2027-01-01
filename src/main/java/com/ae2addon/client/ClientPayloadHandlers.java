@@ -26,12 +26,10 @@ public final class ClientPayloadHandlers {
     public static void handleLaneList(LaneListPacket msg, IPayloadContext context) {
         context.enqueueWork(() -> {
             var mc = Minecraft.getInstance();
-            if (mc.player != null && mc.player.containerMenu instanceof IntegratedCPUMenu menu) {
-                menu.fullLanes = msg.lanes();
-                menu.laneCount = msg.laneCount();
-                menu.activeJobs = msg.activeJobs();
-                menu.formed = msg.formed();
-                menu.selectedLaneIndex = msg.selectedLaneIndex();
+            if (mc.player != null
+                    && mc.player.containerMenu instanceof IntegratedCPUMenu menu
+                    && menu.containerId == msg.page().containerId()) {
+                menu.receiveLaneChunk(msg);
             }
         });
     }
@@ -39,8 +37,10 @@ public final class ClientPayloadHandlers {
     public static void handleOrderList(OrderListPacket msg, IPayloadContext context) {
         context.enqueueWork(() -> {
             var mc = Minecraft.getInstance();
-            if (mc.player != null && mc.player.containerMenu instanceof IntegratedCPUMenu menu) {
-                menu.fullOrders = msg.orders();
+            if (mc.player != null
+                    && mc.player.containerMenu instanceof IntegratedCPUMenu menu
+                    && menu.containerId == msg.page().containerId()) {
+                menu.receiveOrderChunk(msg);
             }
         });
     }

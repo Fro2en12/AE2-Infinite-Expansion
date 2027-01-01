@@ -67,66 +67,107 @@ public class MegaOrderSavedData extends SavedData {
         return data;
     }
 
-    /** 单个订单的存档快照 */
+    /** 保存请求端的序列化 link 和原批次索引。尾批大小可能不同，完成顺序也不固定。 */
+    public record ActiveBatch(int index, CompoundTag link) {
+        public java.util.UUID craftId() {
+            return link.getUUID("craftId");
+        }
+    }
+
+    public record Anchor(ResourceKey<Level> dimension, BlockPos pos, java.util.UUID coreId, boolean integrated) {}
+
     public static final class OrderSnapshot {
+        public final java.util.UUID orderId;
         public final AEKey what;
         public final long totalAmount;
         public final long perBatch;
-        public final int completedCount;
-        public final int nextBatchIndex;
-        public final BlockPos anchor;
         public final ResourceKey<Level> dimension;
+        public final Anchor anchor;
+        public final java.util.BitSet completed;
+        public final List<ActiveBatch> activeBatches;
 
-        public OrderSnapshot(AEKey what, long totalAmount, long perBatch,
-                             int completedCount, int nextBatchIndex,
-                             BlockPos anchor, ResourceKey<Level> dimension) {
+        public OrderSnapshot(java.util.UUID orderId, AEKey what, long totalAmount, long perBatch,
+                             ResourceKey<Level> dimension, Anchor anchor, java.util.BitSet completed,
+                             List<ActiveBatch> activeBatches) {
+            this.orderId = orderId;
             this.what = what;
             this.totalAmount = totalAmount;
             this.perBatch = perBatch;
-            this.completedCount = completedCount;
-            this.nextBatchIndex = nextBatchIndex;
-            this.anchor = anchor;
             this.dimension = dimension;
+            this.anchor = anchor;
+            this.completed = (java.util.BitSet) completed.clone();
+            this.activeBatches = List.copyOf(activeBatches);
         }
 
         public CompoundTag save(HolderLookup.Provider registries) {
             CompoundTag tag = new CompoundTag();
-            if (what != null) {
-                tag.put("what", what.toTagGeneric(registries));
-            }
+            tag.putUUID("id", orderId);
+            tag.put("what", what.toTagGeneric(registries));
             tag.putLong("total", totalAmount);
             tag.putLong("perBatch", perBatch);
-            tag.putInt("done", completedCount);
-            tag.putInt("next", nextBatchIndex);
-            if (anchor != null) {
-                tag.putInt("ax", anchor.getX());
-                tag.putInt("ay", anchor.getY());
-                tag.putInt("az", anchor.getZ());
-            }
+            tag.putInt("done", completed.cardinality());
+            tag.putLongArray("completed", completed.toLongArray());
             tag.putString("dim", dimension.location().toString());
+            if (anchor != null) {
+                tag.putInt("ax", anchor.pos().getX());
+                tag.putInt("ay", anchor.pos().getY());
+                tag.putInt("az", anchor.pos().getZ());
+                tag.putString("anchorDim", anchor.dimension().location().toString());
+                tag.putBoolean("integrated", anchor.integrated());
+                if (anchor.coreId() != null) tag.putUUID("coreId", anchor.coreId());
+            }
+            ListTag active = new ListTag();
+            for (ActiveBatch batch : activeBatches) {
+                CompoundTag entry = new CompoundTag();
+                entry.putInt("index", batch.index());
+                entry.put("link", batch.link().copy());
+                active.add(entry);
+            }
+            tag.put("active", active);
             return tag;
         }
 
         public static OrderSnapshot load(CompoundTag tag, HolderLookup.Provider registries) {
             try {
                 AEKey what = AEKey.fromTagGeneric(registries, tag.getCompound("what"));
-                if (what == null) {
-                    return null;
-                }
                 long total = tag.getLong("total");
                 long perBatch = tag.getLong("perBatch");
-                if (total <= 0 || perBatch <= 0) {
-                    return null;
-                }
-                int done = tag.getInt("done");
-                int next = tag.getInt("next");
-                BlockPos anchor = tag.contains("ax")
-                        ? new BlockPos(tag.getInt("ax"), tag.getInt("ay"), tag.getInt("az"))
-                        : null;
+                if (what == null || total <= 0 || perBatch <= 0) return null;
+                long count = (total - 1) / perBatch + 1;
+                if (count > 10_000_000) return null; // maxBatchCount 配置上界
+                var id = tag.hasUUID("id") ? tag.getUUID("id") : java.util.UUID.randomUUID();
                 ResourceKey<Level> dim = ResourceKey.create(Registries.DIMENSION,
                         ResourceLocation.parse(tag.getString("dim")));
-                return new OrderSnapshot(what, total, perBatch, done, next, anchor, dim);
+                Anchor anchor = null;
+                if (tag.contains("ax") && tag.contains("ay") && tag.contains("az")) {
+                    ResourceKey<Level> anchorDim = tag.contains("anchorDim")
+                            ? ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(tag.getString("anchorDim")))
+                            : dim;
+                    anchor = new Anchor(anchorDim, new BlockPos(tag.getInt("ax"), tag.getInt("ay"), tag.getInt("az")),
+                            tag.hasUUID("coreId") ? tag.getUUID("coreId") : null,
+                            !tag.contains("integrated") || tag.getBoolean("integrated"));
+                }
+                var completed = java.util.BitSet.valueOf(tag.getLongArray("completed"));
+                if (!tag.contains("completed")) {
+                    // 旧档只记录完成数，没有每批的 link 或索引。
+                    completed.set(0, Math.clamp(tag.getInt("done"), 0, (int) count));
+                }
+                if (completed.length() > count) return null;
+                List<ActiveBatch> active = new ArrayList<>();
+                var seen = (java.util.BitSet) completed.clone();
+                var ids = new java.util.HashSet<java.util.UUID>();
+                for (var t : tag.getList("active", Tag.TAG_COMPOUND)) {
+                    var entry = (CompoundTag) t;
+                    int index = entry.getInt("index");
+                    var link = entry.getCompound("link");
+                    if (index < 0 || index >= count || seen.get(index) || !link.hasUUID("craftId")
+                            || !link.getBoolean("req") || !ids.add(link.getUUID("craftId"))) return null;
+                    seen.set(index);
+                    active.add(new ActiveBatch(index, link.copy()));
+                }
+                return new OrderSnapshot(id, what, total, perBatch, dim, anchor, completed, active);
             } catch (RuntimeException e) {
+                com.ae2addon.AE2Addon.LOGGER.warn("无法读取巨型订单快照", e);
                 return null;
             }
         }

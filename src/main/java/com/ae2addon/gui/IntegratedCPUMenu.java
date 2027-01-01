@@ -7,6 +7,9 @@ import appeng.menu.locator.MenuLocators;
 import appeng.menu.me.crafting.CraftingCPUMenu;
 import com.ae2addon.block.IntegratedCPUBE;
 import com.ae2addon.init.ModMenuTypes;
+import com.ae2addon.network.CpuListPage;
+import com.ae2addon.network.LaneListPacket;
+import com.ae2addon.network.OrderListPacket;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
@@ -56,13 +59,27 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
     public volatile java.util.List<String> fullLanes = java.util.List.of();
 
     /** 客户端：巨型订单列表（OrderListPacket 同步） */
-    public volatile java.util.List<String> fullOrders = java.util.List.of();
+    public volatile java.util.List<OrderListPacket.Entry> fullOrders = java.util.List.of();
 
-    /** 服务端：上次发送的 lane 列表指纹（变化检测，防高频刷包） */
-    private String lastLanesKey = "";
+    private final CpuListPage.Receiver<String> lanePages = new CpuListPage.Receiver<>();
+    private final CpuListPage.Receiver<OrderListPacket.Entry> orderPages = new CpuListPage.Receiver<>();
+    private int syncSeq;
+    private java.util.List<String> lastLanes = java.util.List.of();
+    private java.util.List<OrderListPacket.Entry> lastOrders = java.util.List.of();
 
-    /** 服务端：上次发送的订单列表指纹 */
-    private String lastOrdersKey = "";
+    public void receiveLaneChunk(LaneListPacket msg) {
+        lanePages.accept(containerId, msg.page(), msg.lanes(), result -> {
+            fullLanes = result;
+            laneCount = result.size();
+            activeJobs = msg.activeJobs();
+            formed = msg.formed();
+            selectedLaneIndex = msg.selectedLaneIndex();
+        });
+    }
+
+    public void receiveOrderChunk(OrderListPacket msg) {
+        orderPages.accept(containerId, msg.page(), msg.orders(), result -> fullOrders = result);
+    }
 
     private final IntegratedCPUBE core;
 
@@ -73,7 +90,7 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
         super(ModMenuTypes.INTEGRATED_CPU.get(), id, playerInventory, core);
         this.core = core;
         registerClientAction(ACTION_SELECT_LANE, Integer.class, this::selectLaneServer);
-        registerClientAction(ACTION_CANCEL_ORDER, Integer.class, this::cancelOrderServer);
+        registerClientAction(ACTION_CANCEL_ORDER, String.class, this::cancelOrderServer);
     }
 
     // 客户端构造（NeoForge IMenuTypeExtension 工厂）：从网络包读 locator 定位 host
@@ -123,12 +140,9 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
         }
     }
 
-    /**
-     * 客户端请求：取消指定索引的巨型订单（整个订单，含所有批次）。
-     */
-    public void cancelOrder(int index) {
-        if (isClientSide()) {
-            sendClientAction(ACTION_CANCEL_ORDER, index);
+    public void cancelOrder(java.util.UUID orderId) {
+        if (isClientSide() && orderId != null) {
+            sendClientAction(ACTION_CANCEL_ORDER, orderId.toString());
         }
     }
 
@@ -150,9 +164,6 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
         }
     }
 
-    /**
-     * 服务端处理：取消巨型订单（按订单面板索引）。
-     */
     private appeng.api.networking.IGrid currentGrid() {
         try {
             if (core != null && core.getMainNode() != null && core.getMainNode().getNode() != null) {
@@ -163,11 +174,17 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
         return null;
     }
 
-    private void cancelOrderServer(int index) {
-        if (!stillValid(getPlayer())) {
+    private void cancelOrderServer(String rawOrderId) {
+        if (!stillValid(getPlayer()) || rawOrderId == null) {
             return;
         }
-        com.ae2addon.crafting.BatchedCraftingQueue.cancelOrder(currentGrid(), index);
+        try {
+            java.util.UUID orderId = java.util.UUID.fromString(rawOrderId);
+            if (lastOrders.stream().anyMatch(row -> row.id().equals(orderId))) {
+                com.ae2addon.crafting.BatchedCraftingQueue.cancelOrder(currentGrid(), orderId);
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
     }
 
     @Override
@@ -199,13 +216,11 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
             laneCount = cpus.size();
             activeJobs = active;
             // 完整列表变化检测：状态类型变化（空闲/忙碌/销毁）才发，避免每 tick 刷包
-            String key = String.join("\u0000", lanes);
-            if (!key.equals(lastLanesKey)) {
-                lastLanesKey = key;
-                if (getPlayer() instanceof net.minecraft.server.level.ServerPlayer sp) {
-                    PacketDistributor.sendToPlayer(sp, new com.ae2addon.network.LaneListPacket(
-                            lanes, laneCount, active, formed, selectedLaneIndex));
-                }
+            if (!lanes.equals(lastLanes) && getPlayer() instanceof ServerPlayer sp) {
+                lastLanes = lanes;
+                CpuListPage.send(containerId, ++syncSeq, lanes, (page, rows) ->
+                        PacketDistributor.sendToPlayer(sp, new LaneListPacket(
+                                page, rows, activeJobs, formed, selectedLaneIndex)));
             }
             // 兼容：同步前 8 个到 @GuiSync 字段（旧字段保留，客户端优先用 fullLanes）
             setLaneField(0, lanes.size() > 0 ? lanes.get(0) : "");
@@ -227,16 +242,14 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
      *  不同网络的 CPU 终端不应显示同一巨型订单——此前全局列表导致所有 CPU 同步显示）。 */
     private void syncOrders() {
         var orderList = com.ae2addon.crafting.BatchedCraftingQueue.getOrders(currentGrid());
-        var descs = new java.util.ArrayList<String>(orderList.size());
+        var entries = new java.util.ArrayList<OrderListPacket.Entry>(orderList.size());
         for (var order : orderList) {
-            descs.add(describeOrder(order));
+            entries.add(new OrderListPacket.Entry(order.getOrderId(), describeOrder(order)));
         }
-        String key = String.join("\u0000", descs);
-        if (!key.equals(lastOrdersKey)) {
-            lastOrdersKey = key;
-            if (getPlayer() instanceof net.minecraft.server.level.ServerPlayer sp) {
-                PacketDistributor.sendToPlayer(sp, new com.ae2addon.network.OrderListPacket(descs));
-            }
+        if (!entries.equals(lastOrders) && getPlayer() instanceof ServerPlayer sp) {
+            lastOrders = entries;
+            CpuListPage.send(containerId, ++syncSeq, entries, (page, rows) ->
+                    PacketDistributor.sendToPlayer(sp, new OrderListPacket(page, rows)));
         }
     }
 
@@ -256,7 +269,7 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
             case CANCELLED -> "gui.ae2addon.order.cancelled";
         };
         Component desc = Component.translatable("gui.ae2addon.order.line",
-                Component.literal(itemName),
+                Component.literal(net.minecraft.util.StringUtil.truncateStringIfNecessary(itemName, 512, true)),
                 order.getCompletedCount(), order.getBatchCount(),
                 Component.translatable(statusKey));
         return Component.Serializer.toJson(desc, registryAccess());
@@ -320,7 +333,7 @@ public class IntegratedCPUMenu extends CraftingCPUMenu {
                     }
                 }
                 // 注意：不带百分比——进度每 tick 变化会导致 LaneListPacket 节流失效
-                desc = Component.translatable("gui.ae2addon.cpu.lane.working_item", name, itemName);
+                desc = Component.translatable("gui.ae2addon.cpu.lane.working_item", name, net.minecraft.util.StringUtil.truncateStringIfNecessary(itemName, 512, true));
             }
         }
         return Component.Serializer.toJson(desc, registryAccess());

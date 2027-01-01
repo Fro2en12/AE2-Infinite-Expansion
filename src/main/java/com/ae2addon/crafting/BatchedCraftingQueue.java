@@ -59,6 +59,7 @@ public final class BatchedCraftingQueue {
     }
 
     public static void add(BatchedCraftingOrder order) {
+        ensureRestored(order.getLevel().getServer());
         synchronized (orders) {
             orders.add(order);
         }
@@ -120,7 +121,8 @@ public final class BatchedCraftingQueue {
         appeng.api.networking.crafting.ICraftingCPU best = null;
         long bestStorage = -1;
         for (var cpu : grid.getCraftingService().getCpus()) {
-            if (cpu.isBusy()) {
+            if (cpu.isBusy() || (cpu instanceof appeng.me.cluster.implementations.CraftingCPUCluster cluster
+                    && !cluster.craftingLogic.getInventory().list.isEmpty())) {
                 continue;
             }
             long storage = cpu.getAvailableStorage();
@@ -133,6 +135,11 @@ public final class BatchedCraftingQueue {
     }
 
     @SubscribeEvent
+    public static void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
+        if (lastRestoredServer == event.getServer()) saveAll();
+    }
+
+    @SubscribeEvent
     public static void onServerTick(ServerTickEvent.Post event) {
         ensureRestored(event.getServer());
         List<BatchedCraftingOrder> snapshot;
@@ -142,9 +149,7 @@ public final class BatchedCraftingQueue {
             }
             snapshot = new ArrayList<>(orders);
         }
-        if (++saveCounter % 20 == 0) {
-            saveAll();
-        }
+        boolean changed = ++saveCounter % 20 == 0;
         List<BatchedCraftingOrder> removed = new ArrayList<>();
         for (BatchedCraftingOrder order : snapshot) {
             if (order.getLevel() == null || order.getLevel().isClientSide) {
@@ -153,6 +158,7 @@ public final class BatchedCraftingQueue {
             boolean alive;
             try {
                 alive = order.tick();
+                changed |= order.consumeProgressChange();
             } catch (RuntimeException e) {
                 com.ae2addon.AE2Addon.LOGGER.error(
                         "[ae2addon] 巨型订单 tick 异常，已强制终止 what={}",
@@ -179,33 +185,8 @@ public final class BatchedCraftingQueue {
             synchronized (orders) {
                 orders.removeAll(removed);
             }
-            for (BatchedCraftingOrder order : removed) {
-                purgeFromSave(order);
-            }
         }
-    }
-
-    private static void purgeFromSave(BatchedCraftingOrder removed) {
-        try {
-            var level = removed.getLevel();
-            if (level == null || level.isClientSide) {
-                return;
-            }
-            List<com.ae2addon.data.MegaOrderSavedData.OrderSnapshot> snapshots;
-            synchronized (orders) {
-                snapshots = new ArrayList<>();
-                for (var o : orders) {
-                    if (o.getLevel() == level) {
-                        snapshots.add(o.snapshot());
-                    }
-                }
-            }
-            var data = com.ae2addon.data.MegaOrderSavedData.get(level);
-            data.setOrders(snapshots);
-        } catch (RuntimeException e) {
-            com.ae2addon.AE2Addon.LOGGER.warn(
-                    "[ae2addon] 清理订单存档失败", e);
-        }
+        if (changed || !removed.isEmpty()) saveAll(removed);
     }
 
     public static int size() {
@@ -260,9 +241,17 @@ public final class BatchedCraftingQueue {
     }
 
     private static void saveAll() {
+        saveAll(List.of());
+    }
+
+    private static void saveAll(List<BatchedCraftingOrder> removed) {
         try {
             var byLevel = new HashMap<net.minecraft.server.level.ServerLevel,
                     List<com.ae2addon.data.MegaOrderSavedData.OrderSnapshot>>();
+            // 同一 tick 完成多单也只写一次。维度内最后一单结束时须覆盖磁盘上的旧快照。
+            for (var order : removed) {
+                byLevel.computeIfAbsent(order.getLevel(), k -> new ArrayList<>());
+            }
             synchronized (orders) {
                 for (var order : orders) {
                     var level = order.getLevel();
@@ -281,15 +270,21 @@ public final class BatchedCraftingQueue {
         }
     }
 
+    // 仅用于全局持久化等内部调用；网格级查询必须传非空 grid
     public static List<BatchedCraftingOrder> getOrders() {
-        return getOrders(null);
+        synchronized (orders) {
+            return new ArrayList<>(orders);
+        }
     }
 
     public static List<BatchedCraftingOrder> getOrders(@Nullable IGrid grid) {
+        if (grid == null) {
+            return List.of();
+        }
         synchronized (orders) {
             var result = new ArrayList<BatchedCraftingOrder>(orders.size());
             for (var order : orders) {
-                if (grid == null || order.sameGrid(grid)) {
+                if (order.sameGrid(grid)) {
                     result.add(order);
                 }
             }
@@ -297,30 +292,23 @@ public final class BatchedCraftingQueue {
         }
     }
 
-    /** 订单面板用：按所属网格 + 过滤后索引取消订单（防止跨网络删错别人的订单）。 */
-    public static void cancelOrder(@Nullable IGrid grid, int index) {
-        if (index < 0) {
+    public static void cancelOrder(@Nullable IGrid grid, @Nullable UUID orderId) {
+        if (grid == null || orderId == null) {
             return;
         }
         BatchedCraftingOrder target = null;
         synchronized (orders) {
-            int matched = 0;
             for (var order : orders) {
-                if (grid == null || order.sameGrid(grid)) {
-                    if (matched == index) {
-                        target = order;
-                        break;
-                    }
-                    matched++;
+                if (order.sameGrid(grid) && orderId.equals(order.getOrderId())) {
+                    target = order;
+                    break;
                 }
             }
         }
         if (target != null) {
             target.cancelOrder();
+            synchronized (orders) { orders.remove(target); }
+            saveAll(List.of(target));
         }
-    }
-
-    public static void cancelOrder(int index) {
-        cancelOrder(null, index);
     }
 }

@@ -15,6 +15,12 @@ import appeng.api.stacks.KeyCounter;
 import appeng.crafting.CraftingPlan;
 import appeng.crafting.execution.CraftingSubmitResult;
 import com.ae2addon.util.ChatLog;
+import appeng.blockentity.crafting.CraftingBlockEntity;
+import appeng.me.cluster.implementations.CraftingCPUCluster;
+import com.ae2addon.block.IntegratedCPUBE;
+import com.ae2addon.data.MegaOrderSavedData.ActiveBatch;
+import com.ae2addon.data.MegaOrderSavedData.Anchor;
+import com.ae2addon.data.MegaOrderSavedData.OrderSnapshot;
 import net.minecraft.server.level.ServerLevel;
 
 import java.util.ArrayList;
@@ -97,12 +103,21 @@ public final class BatchedCraftingOrder {
     private final List<Long> batchAmounts;
     private final List<BatchProgress> running = new ArrayList<>();
 
-    /** 恢复锚点：订单所属网格的集成 CPU 方块位置（重进后重新绑定网格） */
-    private net.minecraft.core.BlockPos anchorPos;
+    private final java.util.UUID orderId;
+    private Anchor anchor;
+    private final java.util.BitSet completed = new java.util.BitSet();
+    private final java.util.BitSet restoredIndices = new java.util.BitSet();
+    private final List<ActiveBatch> pendingReattach = new ArrayList<>();
+    private boolean progressChanged;
 
-    /** 设置恢复锚点（下单时从网格 CPU 反查，供存档恢复快速绑定）。 */
-    public void setAnchorPos(net.minecraft.core.BlockPos pos) {
-        this.anchorPos = pos;
+    public java.util.UUID getOrderId() {
+        return orderId;
+    }
+
+    boolean consumeProgressChange() {
+        boolean changed = progressChanged;
+        progressChanged = false;
+        return changed;
     }
 
     /** 强制终止（队列 tick 异常时兜底）：标记失败并取消进行中批次。 */
@@ -114,30 +129,31 @@ public final class BatchedCraftingOrder {
     private int nextBatchIndex = 0;
     private int completedCount = 0;
     private Status status = Status.QUEUED;
-    /**
-     * CPU 持续忙计时起点（NO_SUITABLE_CPU_FOUND 连续重试的 tick 起点）。
-     * 按 tick 判死（6000 tick ≈ 5 分钟）而非按重试次数——多批同时卡住时
-     * 重试次数每 tick 暴涨（几十批 × 每 tick），按次数会在几秒内误取消
-     * （sensei 实测 16:44「取消的有点太快」）。任一批次提交成功即重置。
-     */
     private long busySinceTick = Long.MIN_VALUE;
+    private long nextRetryTick = Long.MIN_VALUE;
+    private long lastBusyLogTick = Long.MIN_VALUE;
+    private int busyBackoffTicks;
 
     /** 单个批次的运行状态 */
     private static final class BatchProgress {
+        final int index;
         final long amount;
         Future<ICraftingPlan> pendingSimulation;
         ICraftingLink link;
         /** 同量批次正在模拟 → 等待模板（不重复模拟，见 simulatingAmounts） */
         boolean waitingTemplate;
 
-        BatchProgress(long amount) {
+        BatchProgress(int index, long amount) {
+            this.index = index;
             this.amount = amount;
         }
     }
-    private BatchedCraftingOrder(ServerLevel level, IGrid grid, IGridNode simNode,
+
+    private BatchedCraftingOrder(java.util.UUID orderId, ServerLevel level, IGrid grid, IGridNode simNode,
                                  AEKey what, long totalAmount,
                                  ICraftingRequester requester, IActionSource source,
                                  List<Long> batchAmounts) {
+        this.orderId = orderId;
         this.level = level;
         this.grid = grid;
         this.simNode = simNode;
@@ -146,20 +162,12 @@ public final class BatchedCraftingOrder {
         this.requester = requester;
         this.source = source;
 
-        // 后续构造逻辑（批次拆分等）
-        this.batchAmounts = new java.util.ArrayList<>(batchAmounts);
+        this.batchAmounts = batchAmounts;
     }
 
-    /**
-     * 订单是否属于目标网格（订单面板按网络隔离显示用）。
-     * 订单网格未绑定（恢复期）时返回 true（宽松放行，避免恢复期订单消失）；
-     * 目标网格为 null 时返回 true（全量视图兼容）。
-     */
+    /** 未绑定的恢复订单不能显示在其他网格中，也不能从其他网格取消。 */
     public boolean sameGrid(IGrid target) {
-        if (target == null || this.grid == null) {
-            return true;
-        }
-        return this.grid == target;
+        return target != null && grid == target;
     }
 
     private static long computeBatchCount(long total, long perBatch) {
@@ -184,16 +192,7 @@ public final class BatchedCraftingOrder {
         return batches;
     }
 
-    /**
-     * 从存档快照恢复订单：网格/节点延迟绑定（锚点 CPU 方块加载后）。
-     * <p>
-     * <b>断点回退（2026-08-21 修复）</b>：nextBatchIndex 语义是「已启动的批次指针」，
-     * 全发模式下首个 tick 就推到总批数，而进行中的批次（AE2 任务）重启后必然丢失——
-     * 若按保存的 nextBatchIndex 恢复，fillWindow 会判定「无新批次可启动」→ 订单死锁，
-     * 线程全空闲、永不完成（sensei 截图实锤：恢复后 0/434 进行中但 CPU 全空闲）。
-     * 修复：未完成批次（nextBatchIndex - completedCount 个）全部回退重跑。
-     * 代价：重启前已提取材料的批次材料损失（材料滞留 CPU 库存），产物不翻倍。
-     */
+    /** 按原批次编号恢复，禁止仅按完成数量回退后重发在途任务。 */
     public static BatchedCraftingOrder restore(
             com.ae2addon.data.MegaOrderSavedData.OrderSnapshot snapshot,
             ServerLevel level) {
@@ -205,21 +204,35 @@ public final class BatchedCraftingOrder {
         if (batches.isEmpty()) {
             return null;
         }
-        var order = new BatchedCraftingOrder(level, null, null,
-                snapshot.what, snapshot.totalAmount, null,
-                appeng.api.networking.security.IActionSource.empty(), batches);
-        order.completedCount = Math.max(0, Math.min(snapshot.completedCount, batches.size()));
-        // 回退到已完成处：已启动未完成的批次全部重跑（任务不跨存档）
-        order.nextBatchIndex = order.completedCount;
-        order.anchorPos = snapshot.anchor;
+        var order = new BatchedCraftingOrder(snapshot.orderId, level, null, null,
+                snapshot.what, snapshot.totalAmount, null, IActionSource.empty(), batches);
+        order.completed.or(snapshot.completed);
+        order.completedCount = order.completed.cardinality();
+        order.pendingReattach.addAll(snapshot.activeBatches);
+        for (var batch : snapshot.activeBatches) order.restoredIndices.set(batch.index());
+        order.anchor = snapshot.anchor;
+        if (order.anchor == null) {
+            com.ae2addon.AE2Addon.LOGGER.warn("巨型订单 {} 缺少原网络锚点，暂停自动派发", order.orderId);
+        }
         return order;
     }
 
-    /** 导出存档快照（锚点取所属集成 CPU 方块位置）。 */
-    public com.ae2addon.data.MegaOrderSavedData.OrderSnapshot snapshot() {
-        return new com.ae2addon.data.MegaOrderSavedData.OrderSnapshot(
-                what, totalAmount, batchAmounts.get(0),
-                completedCount, nextBatchIndex, anchorPos, level.dimension());
+    public OrderSnapshot snapshot() {
+        var active = new ArrayList<>(pendingReattach);
+        var done = (java.util.BitSet) completed.clone();
+        for (var batch : running) {
+            if (batch.link == null) continue; // 尚未提交的模拟无需持久化
+            if (batch.link.isDone()) {
+                done.set(batch.index);
+            } else {
+                var tag = new net.minecraft.nbt.CompoundTag();
+                // AE2 构造请求端强制要求 req=true，不能使用 CPU 端的序列化标签。
+                batch.link.writeToNBT(tag);
+                active.add(new ActiveBatch(batch.index, tag));
+            }
+        }
+        return new OrderSnapshot(orderId, what, totalAmount, batchAmounts.get(0),
+                level.dimension(), anchor, done, active);
     }
 
     /**
@@ -300,9 +313,9 @@ public final class BatchedCraftingOrder {
             return null;
         }
 
-        var order = new BatchedCraftingOrder(level, grid, null, finalOutput.what(),
+        var order = new BatchedCraftingOrder(java.util.UUID.randomUUID(), level, grid, null, finalOutput.what(),
                 finalOutput.amount(), requester, source, batches);
-        order.anchorPos = findAnchorPos(grid);
+        order.anchor = findAnchor(grid);
         return order;
     }
 
@@ -364,9 +377,9 @@ public final class BatchedCraftingOrder {
         if (batches.size() <= 1) {
             return null;
         }
-        var order = new BatchedCraftingOrder(level, grid, grid.getPivot(), finalOutput.what(),
+        var order = new BatchedCraftingOrder(java.util.UUID.randomUUID(), level, grid, grid.getPivot(), finalOutput.what(),
                 finalOutput.amount(), null, source, batches);
-        order.anchorPos = findAnchorPos(grid);
+        order.anchor = findAnchor(grid);
         return order;
     }
 
@@ -408,27 +421,28 @@ public final class BatchedCraftingOrder {
             return null;
         }
 
-        var order = new BatchedCraftingOrder(level, grid, simNode,
+        var order = new BatchedCraftingOrder(java.util.UUID.randomUUID(), level, grid, simNode,
                 plan.finalOutput().what(), total, requester, source, batches);
-        order.anchorPos = findAnchorPos(grid);
+        order.anchor = findAnchor(grid);
         return order;
     }
 
-    /** 从网格反查集成 CPU 方块位置（恢复锚点），找不到返回 null（恢复时走扫描兜底）。 */
-    private static net.minecraft.core.BlockPos findAnchorPos(IGrid grid) {
-        try {
-            for (var cpu : grid.getCraftingService().getCpus()) {
-                if (cpu instanceof appeng.me.cluster.implementations.CraftingCPUCluster cluster) {
-                    var owner = com.ae2addon.block.IntegratedCPURegistry.ownerOf(cluster);
-                    if (owner != null) {
-                        return owner.getBlockPos();
-                    }
-                }
+    /** 订单所在维度未必是 CPU 所在维度。优先使用带持久化身份的集成 CPU。 */
+    private static Anchor findAnchor(IGrid grid) {
+        Anchor ordinary = null;
+        for (var cpu : grid.getCraftingService().getCpus()) {
+            if (!(cpu instanceof CraftingCPUCluster cluster) || cluster.isDestroyed()) continue;
+            var node = cluster.getNode();
+            if (node == null || node.getGrid() != grid
+                    || !(node.getOwner() instanceof CraftingBlockEntity be) || be.isRemoved()) continue;
+            if (be instanceof IntegratedCPUBE core && core.isFormed()) {
+                return new Anchor(node.getLevel().dimension(), be.getBlockPos(), core.getAnchorId(), true);
             }
-        } catch (RuntimeException ignored) {
-            // 网格未就绪：恢复时走扫描路径兜底
+            if (!(be instanceof IntegratedCPUBE) && ordinary == null) {
+                ordinary = new Anchor(node.getLevel().dimension(), be.getBlockPos(), null, false);
+            }
         }
-        return null;
+        return ordinary;
     }
 
     /**
@@ -440,17 +454,21 @@ public final class BatchedCraftingOrder {
     public boolean tick() {
         switch (status) {
             case QUEUED -> {
-                // 恢复的订单：等待锚点 CPU 方块加载并绑定网格
-                if (grid == null && !tryBindGrid()) {
-                    return true;
-                }
+                if (grid == null && !tryBindGrid()) return true;
+                if (anchor == null) anchor = findAnchor(grid);
                 status = Status.RUNNING;
-                fillWindow();
+                if (pendingReattach.isEmpty()) fillWindow();
                 return status == Status.RUNNING;
             }
             case RUNNING -> {
-                // 1. 模拟完成的批次 → 提交；等待模板的批次 → 模板就绪后转入模拟完成
+                long nowTick = level.getGameTime();
+                if (!pendingReattach.isEmpty() && nowTick >= nextRetryTick) {
+                    reattachRunningBatches();
+                    if (!pendingReattach.isEmpty()) nextRetryTick = nowTick + 20;
+                }
+                // 退避只暂停新提交，不能跳过下面的完成和取消检查。
                 for (BatchProgress batch : running) {
+                    if (nowTick < nextRetryTick || !pendingReattach.isEmpty()) break;
                     if (batch.waitingTemplate) {
                         ICraftingPlan template = simulatedPlans.get(batch.amount);
                         if (template != null) {
@@ -484,11 +502,11 @@ public final class BatchedCraftingOrder {
                         // 防任何 mixin 拿 plan 做身份判断/修改时炸——8/17 教训）
                         ICraftingPlan cached = simulatedPlans.get(batch.amount);
                         if (cached == null) {
-                            simulatedPlans.put(batch.amount, plan);
-                            simulatingAmounts.remove(batch.amount); // 模板就绪，等待批次可领
-                        } else {
-                            plan = copyPlan(cached);
+                            cached = plan;
+                            simulatedPlans.put(batch.amount, cached);
+                            simulatingAmounts.remove(batch.amount);
                         }
+                        plan = copyPlan(cached);
                         // requester 为 null（玩家终端提交）时用虚拟请求方换取真实 link
                         ICraftingRequester effectiveRequester;
                         if (requester != null) {
@@ -502,35 +520,37 @@ public final class BatchedCraftingOrder {
                         ICraftingSubmitResult result = BatchedCraftingQueue.submitBypass(
                                 grid, plan, effectiveRequester, source);
                         if (result == null || !result.successful()) {
-                            // 2026-08-22：CPU 瞬时不可用（唯一集成 CPU 忙/量子分裂 lane
-                            // 未就绪）不应取消整个订单——批次放回等下个 tick 重试。
-                            // 原实现直接 failAll：388 批的订单第一批提交失败就全取消。
-                            if (result != null && result.errorCode()
-                                    == appeng.api.networking.crafting.CraftingSubmitErrorCode
-                                            .NO_SUITABLE_CPU_FOUND) {
-                                long nowTick = appeng.hooks.ticking.TickHandler.instance()
-                                        .getCurrentTick();
-                                if (busySinceTick == Long.MIN_VALUE) {
-                                    busySinceTick = nowTick;
-                                }
-                                long busyTicks = nowTick - busySinceTick;
-                                if (busyTicks > 0 && busyTicks % 200 == 0) {
-                                    com.ae2addon.AE2Addon.LOGGER.info(
-                                            "[ae2addon] 批次提交 CPU 忙，稍后重试 what={} 进度={}/{} 持续={}s",
-                                            what, completedCount, batchAmounts.size(),
-                                            busyTicks / 20);
-                                }
-                                if (busyTicks > 6000) {
-                                    com.ae2addon.AE2Addon.LOGGER.warn(
-                                            "[ae2addon] 批次提交 CPU 持续忙超过 5 分钟，订单取消 what={}",
-                                            what);
-                                    ChatLog.err(level, null,
-                                            "CPU 持续忙超过 5 分钟，巨型订单已取消");
-                                    failAll();
-                                    return false;
-                                }
+                            if (result != null && result.errorCode() != null && switch (result.errorCode()) {
+                                case NO_SUITABLE_CPU_FOUND, NO_CPU_FOUND, CPU_BUSY -> true;
+                                default -> false;
+                            }) {
+                                busyBackoffTicks = (busyBackoffTicks <= 0) ? 20 : Math.min(200, busyBackoffTicks * 2);
+                                nextRetryTick = nowTick + busyBackoffTicks;
                                 batch.pendingSimulation = CompletableFuture.completedFuture(plan);
-                                continue;
+
+                                if (hasActiveLink()) {
+                                    // 仍有活跃批次正在执行，不累计 6000 tick 空转超时
+                                    busySinceTick = Long.MIN_VALUE;
+                                } else {
+                                    if (busySinceTick == Long.MIN_VALUE) {
+                                        busySinceTick = nowTick;
+                                    }
+                                    long busyTicks = nowTick - busySinceTick;
+                                    if (lastBusyLogTick == Long.MIN_VALUE || nowTick - lastBusyLogTick >= 200) {
+                                        lastBusyLogTick = nowTick;
+                                        com.ae2addon.AE2Addon.LOGGER.info(
+                                                "[ae2addon] 批次提交 CPU 忙，退避 {}t 后重试 id={} what={} 进度={}/{} 持续={}s",
+                                                busyBackoffTicks, orderId, what, completedCount, batchAmounts.size(), busyTicks / 20);
+                                    }
+                                    if (busyTicks > 6000) {
+                                        com.ae2addon.AE2Addon.LOGGER.warn(
+                                                "[ae2addon] 无活跃批次且 CPU 持续忙超 5 分钟，订单取消 id={} what={}", orderId, what);
+                                        ChatLog.err(level, null, "CPU 持续忙超过 5 分钟，巨型订单已取消");
+                                        failAll();
+                                        return false;
+                                    }
+                                }
+                                break; // 本 tick 不再继续尝试其余等待批次
                             }
                             com.ae2addon.AE2Addon.LOGGER.warn(
                                     "[ae2addon] 分批提交失败: what={} 错误码={} 详情={}",
@@ -543,11 +563,14 @@ public final class BatchedCraftingOrder {
                             return false;
                         }
                         batch.link = result.link();
-                        if (effectiveRequester instanceof BatchedRequester br) {
-                            br.trackLink(batch.link);
+                        if (batch.link == null) {
+                            com.ae2addon.AE2Addon.LOGGER.error("巨型订单 {} 提交后缺少请求链路，停止继续派发", orderId);
+                            failAll();
+                            return false;
                         }
-                        // 提交成功：CPU 不再持续忙，重置判死计时
-                        busySinceTick = Long.MIN_VALUE;
+                        if (effectiveRequester instanceof BatchedRequester br) br.trackLink(batch.link);
+                        progressChanged = true;
+                        resetBusyBackoff();
                         if (CraftingCompat.debugLogs) {
                             com.ae2addon.AE2Addon.LOGGER.info(
                                     "[ae2addon] 批次已提交 what={} 进度={}/{}+{}",
@@ -575,8 +598,11 @@ public final class BatchedCraftingOrder {
                         if (fallbackRequester != null) {
                             fallbackRequester.untrackLink(batch.link);
                         }
+                        completed.set(batch.index);
                         completedCount++;
+                        progressChanged = true;
                         iterator.remove();
+                        resetBusyBackoff();
                         if (CraftingCompat.debugLogs) {
                             com.ae2addon.AE2Addon.LOGGER.info(
                                     "[ae2addon] 批次完成 what={} 进度={}/{}",
@@ -586,7 +612,7 @@ public final class BatchedCraftingOrder {
                 }
 
                 // 3. 补新批，保持并行度
-                fillWindow();
+                if (pendingReattach.isEmpty()) fillWindow();
 
                 // 4. 全部完成？
                 if (completedCount == batchAmounts.size() && running.isEmpty()) {
@@ -611,8 +637,9 @@ public final class BatchedCraftingOrder {
         while (status == Status.RUNNING
                 && running.size() < MAX_CONCURRENT
                 && nextBatchIndex < batchAmounts.size()) {
-            BatchProgress batch = new BatchProgress(batchAmounts.get(nextBatchIndex));
-            nextBatchIndex++;
+            int index = nextBatchIndex++;
+            if (completed.get(index) || restoredIndices.get(index)) continue;
+            BatchProgress batch = new BatchProgress(index, batchAmounts.get(index));
             if (!startSimulation(batch)) {
                 failAll();
                 return;
@@ -621,58 +648,72 @@ public final class BatchedCraftingOrder {
         }
     }
 
-    /** 恢复锚点绑定：锚点 CPU 方块优先，否则扫描已加载的集成 CPU（仅单网格场景）。
-     *  2026-08-27：扫描兜底限定「全局只有一个集成 CPU」——多网络时扫描会绑到
-     *  错误网络的 BE（sensei 实测：另一个网络的 CPU 出现本网络订单的运行线程）。
-     *  多网络且锚点未就绪时返回 false 等重试（下个 tick 锚点 BE 加载后再绑）。 */
-    private boolean tryBindGrid() {
-        if (anchorPos != null) {
-            try {
-                if (level.getBlockEntity(anchorPos)
-                        instanceof com.ae2addon.block.IntegratedCPUBE be && be.isFormed()) {
-                    var mainNode = be.getMainNode();
-                    var node = mainNode == null ? null : mainNode.getNode();
-                    if (node != null && node.getGrid() != null) {
-                        this.grid = node.getGrid();
-                        this.simNode = node;
-                        com.ae2addon.AE2Addon.LOGGER.info(
-                                "[ae2addon] 巨型订单恢复绑定网格成功 what={} 进度={}/{} 锚点={}",
-                                what, completedCount, batchAmounts.size(), anchorPos.toShortString());
-                        return true;
-                    }
-                }
-            } catch (RuntimeException ignored) {
-                // 方块未加载/结构未成型，下个 tick 重试
-            }
-        }
-        // 兜底扫描：仅当全局只有一个集成 CPU（单网格测试环境直接命中）
-        com.ae2addon.block.IntegratedCPUBE only = null;
-        int total = 0;
-        for (var be : com.ae2addon.block.IntegratedCPURegistry.all()) {
-            if (be.isRemoved() || !be.isFormed()) {
-                continue;
-            }
-            total++;
-            only = be;
-        }
-        if (total == 1 && only != null) {
-            try {
-                var mainNode = only.getMainNode();
-                var node = mainNode == null ? null : mainNode.getNode();
-                if (node != null && node.getGrid() != null) {
-                    this.grid = node.getGrid();
-                    this.simNode = node;
-                    this.anchorPos = only.getBlockPos();
-                    com.ae2addon.AE2Addon.LOGGER.info(
-                            "[ae2addon] 巨型订单恢复绑定网格成功(扫描·单网格) what={} 进度={}/{}",
-                            what, completedCount, batchAmounts.size());
-                    return true;
-                }
-            } catch (RuntimeException ignored) {
-                // 继续等待
+    private boolean hasActiveLink() {
+        for (BatchProgress b : running) {
+            if (b.link != null && !b.link.isDone() && !b.link.isCanceled()) {
+                return true;
             }
         }
         return false;
+    }
+
+    private void resetBusyBackoff() {
+        busySinceTick = Long.MIN_VALUE;
+        busyBackoffTicks = 0;
+        nextRetryTick = Long.MIN_VALUE;
+        lastBusyLogTick = Long.MIN_VALUE;
+    }
+
+    private boolean tryBindGrid() {
+        if (anchor == null) return false;
+        var targetLevel = level.getServer().getLevel(anchor.dimension());
+        if (targetLevel == null || !targetLevel.hasChunkAt(anchor.pos())
+                || !(targetLevel.getBlockEntity(anchor.pos()) instanceof CraftingBlockEntity be)
+                || be.isRemoved() || be.getCluster() == null || !be.isFormed()) return false;
+        if (be instanceof IntegratedCPUBE core) {
+            if (!anchor.integrated() || (anchor.coreId() != null && !anchor.coreId().equals(core.getAnchorId()))) {
+                return false;
+            }
+        } else if (anchor.integrated()) {
+            return false;
+        }
+        var node = be.getMainNode().getNode();
+        if (node == null || !node.isActive() || node.getGrid() == null) return false;
+        grid = node.getGrid();
+        simNode = node;
+        return true;
+    }
+
+    /**
+     * 只接回原网格已有的任务。CPU 尚未加载时保留快照，不能假定任务丢失并重新扣料。
+     * AE2 自行恢复机器请求端，而玩家下单使用的虚拟请求端由这里补回。
+     */
+    private void reattachRunningBatches() {
+        if (!(grid.getCraftingService() instanceof appeng.me.service.CraftingService service)
+                || !(service instanceof com.ae2addon.api.IntegratedCraftingServiceBridge bridge)) return;
+        var available = new HashSet<java.util.UUID>();
+        for (var cpu : service.getCpus()) {
+            if (cpu instanceof CraftingCPUCluster cluster && cluster.getGrid() == grid) {
+                var link = cluster.craftingLogic.getLastLink();
+                if (link != null) available.add(link.getCraftingID());
+            }
+        }
+        var it = pendingReattach.iterator();
+        while (it.hasNext()) {
+            var saved = it.next();
+            if (!available.contains(saved.craftId())) continue;
+            var request = bridge.ae2addon$requestLink(saved.craftId());
+            if (request == null) {
+                if (fallbackRequester == null) fallbackRequester = new BatchedRequester(simNode, source);
+                request = new appeng.crafting.CraftingLink(saved.link(), fallbackRequester);
+                service.addLink(request);
+                fallbackRequester.trackLink(request);
+            }
+            var progress = new BatchProgress(saved.index(), batchAmounts.get(saved.index()));
+            progress.link = request;
+            running.add(progress);
+            it.remove();
+        }
     }
 
     /**
@@ -694,15 +735,6 @@ public final class BatchedCraftingOrder {
             batch.waitingTemplate = true;
             batch.pendingSimulation = null;
             return true;
-        }
-        IGridNode node = simNode;
-        if (node == null) {
-            try {
-                node = requester == null ? null : requester.getActionableNode();
-            } catch (RuntimeException e) {
-                com.ae2addon.AE2Addon.LOGGER.warn(
-                        "[ae2addon] 发起批次模拟: requester节点不可用", e);
-            }
         }
         try {
             // 2026-08-27 方案2：批次模拟不再走原版 beginCraftingCalculation

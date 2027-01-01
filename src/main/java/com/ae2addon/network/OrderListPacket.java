@@ -12,10 +12,8 @@ import java.util.List;
 /**
  * 巨型订单列表同步包（服务端 → 客户端）。
  */
-public record OrderListPacket(List<String> orders) implements CustomPacketPayload {
-
-    private static final int MAX_ORDERS = 4096;
-    private static final int MAX_STR_LEN = 4096;
+public record OrderListPacket(CpuListPage page, List<Entry> orders) implements CustomPacketPayload {
+    public record Entry(java.util.UUID id, String description) {}
 
     public static final Type<OrderListPacket> TYPE = new Type<>(
             ResourceLocation.fromNamespaceAndPath("ae2addon", "order_list"));
@@ -23,18 +21,21 @@ public record OrderListPacket(List<String> orders) implements CustomPacketPayloa
     public static final StreamCodec<FriendlyByteBuf, OrderListPacket> STREAM_CODEC = new StreamCodec<>() {
         @Override
         public OrderListPacket decode(FriendlyByteBuf buf) {
-            int size = buf.readVarInt();
-            if (size < 0 || size > MAX_ORDERS) {
-                throw new IllegalArgumentException("Invalid order list size: " + size);
+            var page = CpuListPage.read(buf);
+            List<Entry> orders = new ArrayList<>(page.size());
+            for (int i = 0; i < page.size(); i++) {
+                orders.add(new Entry(buf.readUUID(), buf.readUtf(CpuListPage.MAX_CHARS)));
             }
-            List<String> orders = new ArrayList<>(size);
-            for (int i = 0; i < size; i++) orders.add(buf.readUtf(MAX_STR_LEN));
-            return new OrderListPacket(orders);
+            return new OrderListPacket(page, orders);
         }
+
         @Override
         public void encode(FriendlyByteBuf buf, OrderListPacket msg) {
-            buf.writeVarInt(msg.orders.size());
-            for (String s : msg.orders) buf.writeUtf(s, MAX_STR_LEN);
+            msg.page.write(buf, msg.orders.size());
+            for (Entry row : msg.orders) {
+                buf.writeUUID(row.id());
+                buf.writeUtf(row.description(), CpuListPage.MAX_CHARS);
+            }
         }
     };
 

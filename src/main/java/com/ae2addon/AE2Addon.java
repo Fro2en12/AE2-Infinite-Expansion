@@ -35,7 +35,7 @@ public class AE2Addon {
     public static final String MODID = "ae2addon";
     public static final Logger LOGGER = LogManager.getLogger();
 
-    private static final String PROTOCOL_VERSION = "1";
+    private static final String PROTOCOL_VERSION = "2";
 
     public AE2Addon(IEventBus modEventBus, ModContainer modContainer) {
         ModItems.ITEMS.register(modEventBus);
