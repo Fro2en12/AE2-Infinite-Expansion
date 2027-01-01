@@ -257,29 +257,17 @@ public class UnlimitedCellInventory implements StorageCell {
                     }
                 }
             }
-            if (workMode == 1) {
-                for (BigInteger v : s2.values()) {
+            infiniteCount = wl.size() + ul.size() - countWlInUl() + ruleCount;
+            int s2Types = 0;
+            for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
+                AEKey k = e.getKey();
+                BigInteger v = e.getValue();
+                if (v.signum() > 0 && !isInfiniteKey(k)) {
                     bytes = bytes.add(v);
-                    types++;
+                    s2Types++;
                 }
-                infiniteCount = ul.size() + ruleCount;
-                types += infiniteCount;
-            } else if (workMode == 2) {
-                infiniteCount = ul.size() + ruleCount;
-                types += infiniteCount;
-            } else {
-                // wm3: wl + ul（去重）为无限，s2 里非无限的要统计
-                for (BigInteger v : s2.values()) {
-                    bytes = bytes.add(v);
-                }
-                infiniteCount = wl.size() + ul.size() - countWlInUl() + ruleCount;
-                // s2 中非 wl/ul/规则命中的才算类型数
-                int s2Types = 0;
-                for (AEKey k : s2.keySet()) {
-                    if (!wl.contains(k) && !ul.contains(k) && !ruleActive(k)) s2Types++;
-                }
-                types = (int) (infiniteCount + s2Types);
             }
+            types = (int) (infiniteCount + s2Types);
         }
         if (infiniteCount > 0) {
             bytes = bytes.add(BigInteger.valueOf(infiniteCount).multiply(BigInteger.valueOf(INFINITE_BYTES)));
@@ -360,40 +348,32 @@ public class UnlimitedCellInventory implements StorageCell {
             return amount;
         }
         if (mode == 2) {
-            if (matchesRule(what) && !blacklist.contains(what)) {
-                // 触碰模式下记录一下，之后显示无限
-                if (!ruleInstant) {
-                    ruleTouched.add(what);
+            // 显式无限记录优先。旧版本额外写入的 s2 留在原处，取消无限后仍可提取。
+            if (wl.contains(what) || ul.contains(what)) return amount;
+            if (!blacklist.contains(what)) {
+                if (matchesRule(what)) {
+                    if (!ruleInstant && ruleTouched.add(what)) {
+                        dataDirty = true;
+                        save();
+                    }
+                    return amount;
                 }
-                // 双轨合一：s2 中的存量并入承诺额度，避免同一物品被规则段和白名单段重复报告
-                BigInteger existing = s2.remove(what);
-                if (existing != null && existing.signum() > 0) {
-                    ca.put(what, Math.max(ca.getOrDefault(what, 0L), clampToLong(existing)));
+                if (workMode == 2) {
+                    ul.add(what);
+                    BigInteger existing = s2.remove(what);
+                    if (existing != null) ca.put(what, clampToLong(existing));
+                    dataDirty = true;
+                    save();
+                    return amount;
                 }
-                dataDirty = true;
-                save();
-                return amount;
             }
         }
-        if (mode == 2 && workMode == 2 && !blacklist.contains(what)) {
-            if (ul.add(what)) {
-                dataDirty = true;
-                save();
-            }
-            return amount;
-        }
-        if (mode == 2 && workMode == 3 && (wl.contains(what) || ul.contains(what))) {
-            return amount;
-        }
-
-        // ── 非无限路径：用 BigInteger 累加，永不溢出 ──
         Map<AEKey, BigInteger> map = (mode == 1) ? s1 : s2;
         BigInteger biAmount = BigInteger.valueOf(amount);
         map.merge(what, biAmount, BigInteger::add);
         dataDirty = true;
 
-        if (mode == 2 && workMode == 1) {
-            // 检查是否要升级为无限
+        if (mode == 2 && workMode == 1 && !blacklist.contains(what)) {
             BigInteger total = map.get(what);
             if (total.compareTo(BigInteger.valueOf(thr)) >= 0) {
                 ca.put(what, clampToLong(total));
@@ -436,26 +416,8 @@ public class UnlimitedCellInventory implements StorageCell {
             return Math.min(Math.max(amount, 0), INFINITE);
         }
 
-        if (mode == 2) {
-            if (ruleActive(what)) {
-                return Math.min(Math.max(amount, 0), INFINITE);
-            }
-            if (workMode == 3) {
-                if (wl.contains(what) || ul.contains(what)) return Math.min(Math.max(amount, 0), INFINITE);
-                return extractFromMap(s2, what, amount, act);
-            } else if (workMode == 2) {
-                if (ul.contains(what) || wl.contains(what)) {
-                    return Math.min(Math.max(amount, 0), INFINITE);
-                }
-                return 0;
-            } else {
-                if (ul.contains(what) || wl.contains(what)) {
-                    return Math.min(Math.max(amount, 0), INFINITE);
-                }
-            }
-        }
-
-        return extractFromMap((mode == 1) ? s1 : s2, what, amount, act);
+        if (mode == 2 && isInfiniteKey(what)) return Math.min(amount, INFINITE);
+        return extractFromMap(mode == 1 ? s1 : s2, what, amount, act);
     }
 
     private static KeyCache ensureAllKeysCache() {
@@ -547,24 +509,6 @@ public class UnlimitedCellInventory implements StorageCell {
                 }
             }
 
-            if (workMode == 3) {
-                for (AEKey k : wl) {
-                    addInfinite(out, k);
-                }
-                for (AEKey k : ul) {
-                    if (!wl.contains(k)) {
-                        addInfinite(out, k);
-                    }
-                }
-                for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
-                    AEKey k = e.getKey();
-                    if (!wl.contains(k) && !ul.contains(k) && !ruleActive(k)) {
-                        addFiniteSafe(out, k, e.getValue());
-                    }
-                }
-                return;
-            }
-
             for (AEKey k : wl) {
                 addInfinite(out, k);
             }
@@ -573,13 +517,11 @@ public class UnlimitedCellInventory implements StorageCell {
                     addInfinite(out, k);
                 }
             }
-
-            if (workMode == 1) {
-                for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
-                    AEKey k = e.getKey();
-                    if (!wl.contains(k) && !ul.contains(k) && !ruleActive(k)) {
-                        addFiniteSafe(out, k, e.getValue());
-                    }
+            for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
+                AEKey k = e.getKey();
+                BigInteger v = e.getValue();
+                if (v.signum() > 0 && !isInfiniteKey(k)) {
+                    addFiniteSafe(out, k, v);
                 }
             }
             return;
@@ -674,54 +616,27 @@ public class UnlimitedCellInventory implements StorageCell {
         int newWm2 = Math.max(1, Math.min(3, newWm));
         if (workMode == newWm2) return;
 
-        switch (newWm2) {
-            case 1: // → 阈值模式：s2 中达阈值或已在 wl 的 → 升无限
-                Iterator<Map.Entry<AEKey, BigInteger>> it1 = s2.entrySet().iterator();
-                while (it1.hasNext()) {
-                    Map.Entry<AEKey, BigInteger> entry = it1.next();
-                    if (entry.getValue().signum() <= 0) { it1.remove(); continue; }
-                    AEKey key = entry.getKey();
-                    if (wl.contains(key) || entry.getValue().compareTo(BigInteger.valueOf(thr)) >= 0) {
-                        ca.put(key, clampToLong(entry.getValue()));
-                        ul.add(key);
-                        it1.remove();
-                    }
-                }
-                break;
-
-            case 2: // → 存入无限：s2 中所有有数量的 → 升无限
-                Iterator<Map.Entry<AEKey, BigInteger>> it2 = s2.entrySet().iterator();
-                while (it2.hasNext()) {
-                    Map.Entry<AEKey, BigInteger> entry = it2.next();
-                    if (entry.getValue().signum() > 0
-                            && !wl.contains(entry.getKey()) && !ul.contains(entry.getKey())) {
-                        ca.put(entry.getKey(), clampToLong(entry.getValue()));
-                        ul.add(entry.getKey());
-                        it2.remove();
-                    }
-                }
-                break;
-
-            case 3: // → 臻藏模式：s2 中在 wl 或 ul 的 → 升无限
-                Iterator<Map.Entry<AEKey, BigInteger>> it3 = s2.entrySet().iterator();
-                while (it3.hasNext()) {
-                    Map.Entry<AEKey, BigInteger> entry = it3.next();
-                    if (entry.getValue().signum() <= 0) { it3.remove(); continue; }
-                    AEKey key = entry.getKey();
-                    if (wl.contains(key) || ul.contains(key)) {
-                        ca.put(key, clampToLong(entry.getValue()));
-                        ul.add(key);
-                        it3.remove();
-                    }
-                }
-                break;
+        // 只有未进入无限集合且未拉黑的存量可以自动升级。
+        var entries = s2.entrySet().iterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            AEKey key = entry.getKey();
+            if (entry.getValue().signum() <= 0) {
+                entries.remove();
+                continue;
+            }
+            if (wl.contains(key) || ul.contains(key) || blacklist.contains(key)) continue;
+            if (newWm2 == 2 || (newWm2 == 1 && entry.getValue().compareTo(BigInteger.valueOf(thr)) >= 0)) {
+                ca.put(key, clampToLong(entry.getValue()));
+                ul.add(key);
+                entries.remove();
+            }
         }
 
         workMode = newWm2;
         CompoundTag tag = AE2Addon.cellTag(cellItem);
         tag.putInt("wm", newWm2);
         AE2Addon.setCellTag(cellItem, tag);
-        updateSummary();
         dataDirty = true;
         save();
     }
@@ -894,7 +809,9 @@ public class UnlimitedCellInventory implements StorageCell {
         return false;
     }
 
-    /** 规则是否对某 key 生效：立即模式全部命中，触碰模式需触碰过；黑名单永远排除 */
+    private boolean isInfiniteKey(AEKey key) {
+        return wl.contains(key) || ul.contains(key) || ruleActive(key);
+    }
     private boolean ruleActive(AEKey key) {
         if (blacklist.contains(key)) return false;
         if (!matchesRule(key)) return false;
@@ -915,7 +832,13 @@ public class UnlimitedCellInventory implements StorageCell {
             return false;
         }
         blacklist.add(key);
-        // 从触碰集合里也去掉（黑名单物品不该再显示无限）
+        // 手动白名单优先。自动升级的物品退回有限库存，同时保留历史额外存量。
+        if (!wl.contains(key) && ul.remove(key)) {
+            Long committed = ca.remove(key);
+            if (committed != null && committed > 0) {
+                s2.merge(key, BigInteger.valueOf(committed), BigInteger::add);
+            }
+        }
         ruleTouched.remove(key);
         dataDirty = true;
         save();
@@ -935,23 +858,6 @@ public class UnlimitedCellInventory implements StorageCell {
         List<PanelItem> items = new ArrayList<>();
         if (mode != 2) return items;
 
-        if (workMode == 3) {
-            for (AEKey k : wl) {
-                items.add(new PanelItem(k, INFINITE, true));
-            }
-            for (AEKey k : ul) {
-                if (!wl.contains(k)) {
-                    items.add(new PanelItem(k, INFINITE, true));
-                }
-            }
-            for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
-                if (!wl.contains(e.getKey()) && !ul.contains(e.getKey())) {
-                    items.add(new PanelItem(e.getKey(), clampToLong(e.getValue()), false));
-                }
-            }
-            return items;
-        }
-
         for (AEKey k : wl) {
             items.add(new PanelItem(k, INFINITE, true));
         }
@@ -960,14 +866,13 @@ public class UnlimitedCellInventory implements StorageCell {
                 items.add(new PanelItem(k, INFINITE, true));
             }
         }
-        if (workMode == 1) {
-            for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
-                if (!wl.contains(e.getKey()) && !ul.contains(e.getKey())) {
-                    items.add(new PanelItem(e.getKey(), clampToLong(e.getValue()), false));
-                }
+        for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
+            AEKey k = e.getKey();
+            BigInteger v = e.getValue();
+            if (v.signum() > 0 && !isInfiniteKey(k)) {
+                items.add(new PanelItem(k, clampToLong(v), false));
             }
         }
-
         return items;
     }
 
