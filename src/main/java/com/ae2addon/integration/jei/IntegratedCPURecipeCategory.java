@@ -74,14 +74,6 @@ public class IntegratedCPURecipeCategory implements IRecipeCategory<IntegratedCP
                 new IntegratedCPUPreviewWidget(new ScreenPosition(18, 0));
         builder.addWidget(widget);
         builder.addInputHandler(widget);
-        // 材料统计文字
-        int purple = IntegratedCPUStructure.materialCounts()
-                .getOrDefault(net.minecraft.world.level.block.Blocks.PURPLE_CONCRETE, 0);
-        int magenta = IntegratedCPUStructure.materialCounts()
-                .getOrDefault(net.minecraft.world.level.block.Blocks.MAGENTA_CONCRETE, 0);
-        int bookshelf = IntegratedCPUStructure.materialCounts()
-                .getOrDefault(net.minecraft.world.level.block.Blocks.BOOKSHELF, 0);
-        AE2Addon.LOGGER.info("[ae2addon] JEI 集成CPU结构: 紫{} 品红{} 书架{}",
-                purple, magenta, bookshelf);
+
     }
 }

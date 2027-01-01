@@ -68,8 +68,9 @@ public class FeederJadePlugin implements IWailaPlugin {
 
         @Override
         public void appendServerData(CompoundTag data, BlockAccessor accessor) {
-            // 与网络包同一套定位逻辑：方块 BE 直接命中，线缆 part 从 IPartHost 里找
-            FeederHost host = FeederHostResolver.resolve(accessor.getLevel(), accessor.getPosition());
+            var hit = accessor.getHitResult();
+            FeederHost host = FeederHostResolver.resolve(
+                    accessor.getLevel(), accessor.getPosition(), hit == null ? null : hit.getLocation());
             if (host == null) {
                 return;
             }

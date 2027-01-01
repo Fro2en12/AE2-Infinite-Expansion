@@ -38,8 +38,8 @@ import java.util.*;
 public class UnlimitedCellInventory implements StorageCell {
 
     // 1.21 迁移（对齐 upstream/main）：非 final，随配置热加载（AE2AddonConfig.apply 赋值）
-    public static volatile long INFINITE = com.ae2addon.config.AE2AddonConfig.infiniteItemAmount(); // 9223372036854775807
-    public static volatile long INFINITE_BYTES = com.ae2addon.config.AE2AddonConfig.cellDisplayBytes(); // 无限类型在面板中显示的字节数
+    public static volatile long INFINITE = Long.MAX_VALUE;
+    public static volatile long INFINITE_BYTES = 300_000_000L;
 
     /**
      * 报告给 AE2 网络的"无限"显示值。
@@ -78,10 +78,8 @@ public class UnlimitedCellInventory implements StorageCell {
     /** 黑名单：即使命中规则也禁止无限 */
     private Set<AEKey> blacklist = new HashSet<>();
 
-    private static List<AEKey> ALL_KEYS_CACHE = null;
-    private static Set<AEKey> ALL_KEYS_SET = null;
-    private static int ALL_KEYS_VERSION = -1;
-    private static boolean ALL_KEYS_INIT = false;
+    private record KeyCache(int version, List<AEKey> list, Set<AEKey> set) {}
+    private static volatile KeyCache ALL_KEYS = null;
 
     private boolean dataDirty = false;
 
@@ -105,17 +103,22 @@ public class UnlimitedCellInventory implements StorageCell {
         if (thr <= 0) {
             thr = 65536L;
         }
+        boolean tagChanged = false;
         if (tag.hasUUID("uuid")) {
             uuid = tag.getUUID("uuid");
         } else if (hasOldNbtData(tag)) {
             uuid = UUID.randomUUID();
             tag.putUUID("uuid", uuid);
             migrateFromOldNbt(tag);
+            tagChanged = true;
         } else {
             uuid = UUID.randomUUID();
             tag.putUUID("uuid", uuid);
+            tagChanged = true;
         }
-        AE2Addon.setCellTag(cellItem, tag);
+        if (tagChanged) {
+            AE2Addon.setCellTag(cellItem, tag);
+        }
         loadFromSavedData();
     }
 
@@ -153,27 +156,29 @@ public class UnlimitedCellInventory implements StorageCell {
     }
 
     private void copyFromCellData(CellDataSavedData.CellData data) {
-        s1.clear();
-        s1.putAll(data.s1);
-        s2.clear();
-        s2.putAll(data.s2);
-        wl.clear();
-        wl.addAll(data.wl);
-        ul.clear();
-        ul.addAll(data.ul);
-        ca.clear();
-        ca.putAll(data.ca);
-        m3.clear();
-        m3.addAll(data.m3);
-        tags.clear();
-        tags.addAll(data.tags);
-        mods.clear();
-        mods.addAll(data.mods);
-        ruleInstant = data.ruleInstant;
-        ruleTouched.clear();
-        ruleTouched.addAll(data.ruleTouched);
-        blacklist.clear();
-        blacklist.addAll(data.blacklist);
+        synchronized (data) {
+            s1.clear();
+            s1.putAll(data.s1);
+            s2.clear();
+            s2.putAll(data.s2);
+            wl.clear();
+            wl.addAll(data.wl);
+            ul.clear();
+            ul.addAll(data.ul);
+            ca.clear();
+            ca.putAll(data.ca);
+            m3.clear();
+            m3.addAll(data.m3);
+            tags.clear();
+            tags.addAll(data.tags);
+            mods.clear();
+            mods.addAll(data.mods);
+            ruleInstant = data.ruleInstant;
+            ruleTouched.clear();
+            ruleTouched.addAll(data.ruleTouched);
+            blacklist.clear();
+            blacklist.addAll(data.blacklist);
+        }
     }
 
     private void save() {
@@ -183,27 +188,29 @@ public class UnlimitedCellInventory implements StorageCell {
         if (level == null) return;
         CellDataSavedData savedData = CellDataSavedData.get(level);
         CellDataSavedData.CellData data = savedData.getOrCreate(uuid);
-        data.s1.clear();
-        data.s1.putAll(s1);
-        data.s2.clear();
-        data.s2.putAll(s2);
-        data.wl.clear();
-        data.wl.addAll(wl);
-        data.ul.clear();
-        data.ul.addAll(ul);
-        data.ca.clear();
-        data.ca.putAll(ca);
-        data.m3.clear();
-        data.m3.addAll(m3);
-        data.tags.clear();
-        data.tags.addAll(tags);
-        data.mods.clear();
-        data.mods.addAll(mods);
-        data.ruleInstant = ruleInstant;
-        data.ruleTouched.clear();
-        data.ruleTouched.addAll(ruleTouched);
-        data.blacklist.clear();
-        data.blacklist.addAll(blacklist);
+        synchronized (data) {
+            data.s1.clear();
+            data.s1.putAll(s1);
+            data.s2.clear();
+            data.s2.putAll(s2);
+            data.wl.clear();
+            data.wl.addAll(wl);
+            data.ul.clear();
+            data.ul.addAll(ul);
+            data.ca.clear();
+            data.ca.putAll(ca);
+            data.m3.clear();
+            data.m3.addAll(m3);
+            data.tags.clear();
+            data.tags.addAll(tags);
+            data.mods.clear();
+            data.mods.addAll(mods);
+            data.ruleInstant = ruleInstant;
+            data.ruleTouched.clear();
+            data.ruleTouched.addAll(ruleTouched);
+            data.blacklist.clear();
+            data.blacklist.addAll(blacklist);
+        }
         savedData.setDirty();
         updateSummary();
         if (saveProvider != null) {
@@ -239,7 +246,7 @@ public class UnlimitedCellInventory implements StorageCell {
             if (!tags.isEmpty() || !mods.isEmpty()) {
                 if (ruleInstant) {
                     ensureAllKeysCache();
-                    for (AEKey k : ALL_KEYS_CACHE) {
+                    for (AEKey k : ensureAllKeysCache().list()) {
                         if (!wl.contains(k) && !ul.contains(k)
                                 && matchesRule(k) && !blacklist.contains(k)) ruleCount++;
                     }
@@ -323,17 +330,24 @@ public class UnlimitedCellInventory implements StorageCell {
                 && ballKey.getItem() == com.ae2addon.init.ModItems.MATTER_BALL.get()
                 && ballKey.hasComponents()) {
             ServerLevel level = getOverworld();
-            if (level != null) {
-                var ballStack = ballKey.toStack(1);
-                var innerKey = com.ae2addon.item.MatterBallItem.getKey(ballStack, level.registryAccess());
-                long innerAmount = com.ae2addon.item.MatterBallItem.getAmount(ballStack);
-                if (innerKey != null && innerAmount > 0) {
-                    insert(innerKey, innerAmount, act, src, depth + 1);
-                }
+            if (level == null) {
+                return 0;
+            }
+            var ballStack = ballKey.toStack(1);
+            var innerKey = com.ae2addon.item.MatterBallItem.getKey(ballStack, level.registryAccess());
+            long innerAmount = com.ae2addon.item.MatterBallItem.getAmount(ballStack);
+            if (innerKey == null || innerAmount <= 0) {
+                return 0;
+            }
+            BigInteger totalUnpack = BigInteger.valueOf(innerAmount).multiply(BigInteger.valueOf(amount));
+            while (totalUnpack.signum() > 0) {
+                long chunk = totalUnpack.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
+                insert(innerKey, chunk, act, src, depth + 1);
+                totalUnpack = totalUnpack.subtract(BigInteger.valueOf(chunk));
             }
             dataDirty = true;
             save();
-            return amount; // 物质球本身不入库（已解包）
+            return amount;
         }
 
         // ── 无限路径：直接收下，不占内部存储 ──
@@ -361,10 +375,11 @@ public class UnlimitedCellInventory implements StorageCell {
                 return amount;
             }
         }
-        if (mode == 2 && workMode == 2) {
-            if (!ul.contains(what)) ul.add(what);
-            dataDirty = true;
-            save();
+        if (mode == 2 && workMode == 2 && !blacklist.contains(what)) {
+            if (ul.add(what)) {
+                dataDirty = true;
+                save();
+            }
             return amount;
         }
         if (mode == 2 && workMode == 3 && (wl.contains(what) || ul.contains(what))) {
@@ -413,7 +428,11 @@ public class UnlimitedCellInventory implements StorageCell {
         if (amount <= 0) return 0;
 
         if (mode == 3) {
-            if (act == Actionable.MODULATE) m3.add(what);
+            KeyCache kc = ALL_KEYS;
+            if (act == Actionable.MODULATE && (kc == null || !kc.set().contains(what)) && m3.add(what)) {
+                dataDirty = true;
+                save();
+            }
             return Math.min(Math.max(amount, 0), INFINITE);
         }
 
@@ -439,32 +458,26 @@ public class UnlimitedCellInventory implements StorageCell {
         return extractFromMap((mode == 1) ? s1 : s2, what, amount, act);
     }
 
-    private static void ensureAllKeysCache() {
-        // 版本化缓存：注册表条目数变化时自动重建（新模组/数据包加载后不脏读）
+    private static KeyCache ensureAllKeysCache() {
         int version = BuiltInRegistries.ITEM.keySet().size() + BuiltInRegistries.FLUID.keySet().size();
-        if (ALL_KEYS_INIT && ALL_KEYS_VERSION == version) return;
-        ALL_KEYS_INIT = true;
-        ALL_KEYS_VERSION = version;
+        KeyCache cached = ALL_KEYS;
+        if (cached != null && cached.version() == version) {
+            return cached;
+        }
         List<AEKey> list = new ArrayList<>();
         Set<AEKey> set = new HashSet<>();
 
-        Iterator<Item> itemIt = BuiltInRegistries.ITEM.stream().iterator();
-        while (itemIt.hasNext()) {
-            Item item = itemIt.next();
+        for (Item item : BuiltInRegistries.ITEM) {
             try {
                 AEItemKey k = AEItemKey.of(item);
                 if (k != null) {
                     list.add(k);
                     set.add(k);
                 }
-            } catch (Exception e) {
-                // skip
+            } catch (Exception ignored) {
             }
         }
-
-        Iterator<Fluid> fluidIt = BuiltInRegistries.FLUID.stream().iterator();
-        while (fluidIt.hasNext()) {
-            Fluid fluid = fluidIt.next();
+        for (Fluid fluid : BuiltInRegistries.FLUID) {
             try {
                 if (fluid != Fluids.EMPTY) {
                     AEFluidKey k = AEFluidKey.of(fluid);
@@ -473,37 +486,41 @@ public class UnlimitedCellInventory implements StorageCell {
                         set.add(k);
                     }
                 }
-            } catch (Exception e) {
-                // skip
+            } catch (Exception ignored) {
             }
         }
-
-        ALL_KEYS_CACHE = list;
-        ALL_KEYS_SET = set;
+        KeyCache created = new KeyCache(version, List.copyOf(list), Set.copyOf(set));
+        ALL_KEYS = created;
+        return created;
     }
 
-    /**
-     * 安全报告无限库存：多个无限盘/普通存储聚合到同一 KeyCounter 时，
-     * add(Long.MAX) 累加会溢出成负数（模拟看到负库存 → 提取失败 → 缺料）。
-     * 改用 set 取最大值：多盘叠加仍是同一个值，不会溢出。
-     * 1.21 fork 保留了 DISPLAY_INFINITE（MAX/8）作显示上限，给同类型的有限存储留出累加余量。
-     */
     private static void addInfinite(KeyCounter out, AEKey k) {
         if (out.get(k) < DISPLAY_INFINITE) {
             out.set(k, DISPLAY_INFINITE);
         }
     }
 
+    private static void addFiniteSafe(KeyCounter out, AEKey k, BigInteger amount) {
+        if (amount == null || amount.signum() <= 0) {
+            return;
+        }
+        long existing = out.get(k);
+        if (existing >= DISPLAY_INFINITE) {
+            return;
+        }
+        long add = clampToLong(amount);
+        long sum = (add > DISPLAY_INFINITE - existing) ? DISPLAY_INFINITE : existing + add;
+        out.set(k, sum);
+    }
+
     public void getAvailableStacks(KeyCounter out) {
         if (mode == 3) {
-            // 所有注册物品/流体均为无限（upstream 演进：不再只报 m3 已放入的类型）
-            ensureAllKeysCache();
-            for (AEKey k : ALL_KEYS_CACHE) {
+            KeyCache kc = ensureAllKeysCache();
+            for (AEKey k : kc.list()) {
                 addInfinite(out, k);
             }
             for (AEKey k : m3) {
-                // m3 中的 NBT 变体可能不在注册表缓存里；已在缓存中的不重复报告（防溢出）
-                if (!ALL_KEYS_SET.contains(k)) {
+                if (!kc.set().contains(k)) {
                     addInfinite(out, k);
                 }
             }
@@ -511,19 +528,16 @@ public class UnlimitedCellInventory implements StorageCell {
         }
 
         if (mode == 2) {
-            // 规则命中的物品（tags/mods 批量无限）——跳过已在 wl/ul 的，避免重复报告导致 Long 溢出
             if (!tags.isEmpty() || !mods.isEmpty()) {
                 if (ruleInstant) {
-                    // 立即模式：全量遍历所有注册物品
-                    ensureAllKeysCache();
-                    for (AEKey k : ALL_KEYS_CACHE) {
+                    KeyCache kc = ensureAllKeysCache();
+                    for (AEKey k : kc.list()) {
                         if (!wl.contains(k) && !ul.contains(k)
                                 && matchesRule(k) && !blacklist.contains(k)) {
                             addInfinite(out, k);
                         }
                     }
                 } else {
-                    // 触碰模式：只报告存入过的匹配物品
                     for (AEKey k : ruleTouched) {
                         if (!wl.contains(k) && !ul.contains(k)
                                 && matchesRule(k) && !blacklist.contains(k)) {
@@ -545,7 +559,7 @@ public class UnlimitedCellInventory implements StorageCell {
                 for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
                     AEKey k = e.getKey();
                     if (!wl.contains(k) && !ul.contains(k) && !ruleActive(k)) {
-                        out.add(k, clampToLong(e.getValue()));
+                        addFiniteSafe(out, k, e.getValue());
                     }
                 }
                 return;
@@ -564,16 +578,15 @@ public class UnlimitedCellInventory implements StorageCell {
                 for (Map.Entry<AEKey, BigInteger> e : s2.entrySet()) {
                     AEKey k = e.getKey();
                     if (!wl.contains(k) && !ul.contains(k) && !ruleActive(k)) {
-                        out.add(k, clampToLong(e.getValue()));
+                        addFiniteSafe(out, k, e.getValue());
                     }
                 }
             }
             return;
         }
 
-        // mode == 1
         for (Map.Entry<AEKey, BigInteger> e : s1.entrySet()) {
-            out.add(e.getKey(), clampToLong(e.getValue()));
+            addFiniteSafe(out, e.getKey(), e.getValue());
         }
     }
 
@@ -601,13 +614,13 @@ public class UnlimitedCellInventory implements StorageCell {
 
     public CellState getStatus() {
         if (mode == 3) {
-            // 全类型无限：始终有内容，避免 AE2 将 cell 视为 ABSENT（空/不可用）
-            return CellState.TYPES_FULL;
+            return CellState.NOT_EMPTY;
         }
-        if (s1.isEmpty() && s2.isEmpty() && wl.isEmpty() && ul.isEmpty()) {
-            return CellState.ABSENT;
+        if (s1.isEmpty() && s2.isEmpty() && wl.isEmpty() && ul.isEmpty()
+                && tags.isEmpty() && mods.isEmpty()) {
+            return CellState.EMPTY;
         }
-        return CellState.TYPES_FULL;
+        return CellState.NOT_EMPTY;
     }
 
     public double getIdleDrain() {
@@ -615,7 +628,7 @@ public class UnlimitedCellInventory implements StorageCell {
     }
 
     public boolean canFitInsideCell() {
-        return true;
+        return false;
     }
 
     public void persist() {
@@ -623,12 +636,15 @@ public class UnlimitedCellInventory implements StorageCell {
     }
 
     public void setMode(int m) {
-        mode = m;
+        int clamped = Math.max(1, Math.min(3, m));
+        mode = clamped;
         CompoundTag tag = AE2Addon.cellTag(cellItem);
-        tag.putInt("umode", m);
+        tag.putInt("umode", clamped);
         AE2Addon.setCellTag(cellItem, tag);
         updateSummary();
-        save();
+        if (saveProvider != null) {
+            saveProvider.saveChanges();
+        }
     }
 
     public int getMode() {
@@ -640,7 +656,9 @@ public class UnlimitedCellInventory implements StorageCell {
         CompoundTag tag = AE2Addon.cellTag(cellItem);
         tag.putLong("thr", thr);
         AE2Addon.setCellTag(cellItem, tag);
-        save();
+        if (saveProvider != null) {
+            saveProvider.saveChanges();
+        }
     }
 
     public long getThreshold() {

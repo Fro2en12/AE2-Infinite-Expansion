@@ -10,7 +10,6 @@ import mezz.jei.api.ingredients.ITypedIngredient;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Rect2i;
 import net.minecraft.world.item.ItemStack;
-import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.fluids.FluidStack;
 import net.neoforged.neoforge.network.PacketDistributor;
 
@@ -57,8 +56,8 @@ public class FeederGhostHandler implements IGhostIngredientHandler<InfiniteInter
         if (ing instanceof ItemStack || ing instanceof FluidStack) {
             return true;
         }
-        return ModList.get().isLoaded("mekanism")
-                && ing instanceof mekanism.api.chemical.ChemicalStack;
+        return com.ae2addon.compat.MekanismGasCompat.isLoaded()
+                && com.ae2addon.compat.MekanismChemCompat.isChemicalIngredient(ing);
     }
 
     private static class MarkTarget<I> implements Target<I> {
@@ -82,9 +81,8 @@ public class FeederGhostHandler implements IGhostIngredientHandler<InfiniteInter
                 key = AEItemKey.of(stack);
             } else if (ingredient instanceof FluidStack fluid) {
                 key = AEFluidKey.of(fluid);
-            } else if (ModList.get().isLoaded("mekanism")
-                    && ingredient instanceof mekanism.api.chemical.ChemicalStack chemical) {
-                key = com.ae2addon.compat.MekanismChemCompat.keyOfChemical(chemical);
+            } else if (com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+                key = com.ae2addon.compat.MekanismChemCompat.keyOfChemicalObject(ingredient);
             }
             if (key == null) {
                 return;

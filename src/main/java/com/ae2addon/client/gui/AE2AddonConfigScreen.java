@@ -28,6 +28,7 @@ public class AE2AddonConfigScreen extends Screen {
 
     private final Screen parent;
     private final List<Entry> entries = new ArrayList<>();
+    private final List<Object> initialValues = new ArrayList<>();
     private int scrollOffset;
     private int editingIndex = -1;
     private EditBox editBox;
@@ -67,6 +68,9 @@ public class AE2AddonConfigScreen extends Screen {
         entries.add(new Entry("feederPowerFeCap — 感应卡单轮供电FE上限（0/1/2速度卡=此值/×16/无上限）", AE2AddonConfig.FEEDER_POWER_FE_CAP, 1, Integer.MAX_VALUE));
         entries.add(new Entry("feederPowerPassesPerTick — 感应卡每tick供电轮数（1=单轮，N=N×单轮上限）", AE2AddonConfig.FEEDER_POWER_PASSES, 1, 1024));
         entries.add(new Entry("debugLogs — 调试日志", AE2AddonConfig.DEBUG_LOGS, 0, 0));
+        for (Entry entry : entries) {
+            initialValues.add(entry.value().get());
+        }
     }
 
     @Override
@@ -74,6 +78,8 @@ public class AE2AddonConfigScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("保存并应用"), b -> saveAndClose())
                 .bounds(width / 2 - 120, height - 30, 110, 20).build());
         addRenderableWidget(Button.builder(Component.literal("取消"), b -> {
+            cancelEdit();
+            revertValues();
             minecraft.setScreen(parent);
         }).bounds(width / 2 + 10, height - 30, 110, 20).build());
     }
@@ -143,6 +149,7 @@ public class AE2AddonConfigScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mx, double my, double horizontal, double vertical) {
+        cancelEdit();
         int max = Math.max(0, entries.size() - (height - TOP - 40) / ROW_H);
         scrollOffset = Math.max(0, Math.min(max, scrollOffset - (int) vertical * 3));
         return true;
@@ -184,11 +191,11 @@ public class AE2AddonConfigScreen extends Screen {
             return;
         }
         // 数字：创建输入框
-        editingIndex = idx;
         int y = TOP + (idx - scrollOffset) * ROW_H;
         if (y < TOP || y > height - 60) {
             return; // 行不可见
         }
+        editingIndex = idx;
         editBox = new EditBox(font, 12, y + 2, width - 150, 16, Component.literal("值"));
         editBox.setValue(String.valueOf(current));
         editBox.setMaxLength(64);
@@ -207,6 +214,7 @@ public class AE2AddonConfigScreen extends Screen {
             Object parsed;
             if (current instanceof Boolean) {
                 parsed = current; // 布尔不走输入框
+                cancelEdit();
                 return;
             }
             if (current instanceof String) {
@@ -429,14 +437,17 @@ public class AE2AddonConfigScreen extends Screen {
         minecraft.setScreen(parent);
     }
 
+    @SuppressWarnings("unchecked")
+    private void revertValues() {
+        for (int i = 0; i < entries.size() && i < initialValues.size(); i++) {
+            entries.get(i).value().set(initialValues.get(i));
+        }
+    }
+
     @Override
     public void onClose() {
         cancelEdit();
-        try {
-            AE2AddonConfig.SPEC.save();
-            AE2AddonConfig.apply();
-        } catch (RuntimeException ignored) {
-        }
+        revertValues();
         super.onClose();
     }
 }

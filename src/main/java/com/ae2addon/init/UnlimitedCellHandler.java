@@ -6,7 +6,6 @@ import appeng.api.storage.cells.ISaveProvider;
 import appeng.api.storage.cells.StorageCell;
 import com.ae2addon.AE2Addon;
 import com.ae2addon.cell.UnlimitedCellInventory;
-import com.ae2addon.compat.AppliedECompat;
 import com.ae2addon.item.UniversalStorageCell;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -48,9 +47,6 @@ public class UnlimitedCellHandler implements ICellHandler {
         public static void onCommonSetup(FMLCommonSetupEvent event) {
             event.enqueueWork(() -> {
                 StorageCells.addCellHandler(INSTANCE);
-
-                // 尝试注册EMC通道（如果装了AppliedE）
-                AppliedECompat.init();
 
                 AE2Addon.LOGGER.info("⚡ Unlimited Cell Handler registered (unified item+fluid channel)!");
             });

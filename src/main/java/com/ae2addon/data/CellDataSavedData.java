@@ -96,7 +96,7 @@ public class CellDataSavedData extends SavedData {
 
     public static class CellData {
         /** 无限物品在面板中显示的字节数（config cellDisplayBytes 热加载） */
-        public static volatile long INFINITE_BYTES = com.ae2addon.config.AE2AddonConfig.cellDisplayBytes();
+        public static volatile long INFINITE_BYTES = 300_000_000L;
 
         /** BigInteger 存储，突破 Long.MAX_VALUE 限制 */
         public final Map<AEKey, BigInteger> s1 = new HashMap<>();
@@ -117,7 +117,7 @@ public class CellDataSavedData extends SavedData {
         /** 黑名单：即使命中 tag/mod 规则也禁止无限 */
         public final Set<AEKey> blacklist = new HashSet<>();
 
-        public void save(CompoundTag tag, HolderLookup.Provider registries) {
+        public synchronized void save(CompoundTag tag, HolderLookup.Provider registries) {
             putBigIntMap(tag, "s1", s1, registries);
             putBigIntMap(tag, "s2", s2, registries);
             putSet(tag, "wl", wl, registries);
@@ -141,7 +141,7 @@ public class CellDataSavedData extends SavedData {
             getSet(tag, "m3", data.m3, registries);
             getStringSet(tag, "tags", data.tags);
             getStringSet(tag, "mods", data.mods);
-            data.ruleInstant = tag.getBoolean("ri");
+            data.ruleInstant = !tag.contains("ri") || tag.getBoolean("ri");
             getSet(tag, "rt", data.ruleTouched, registries);
             getSet(tag, "bl", data.blacklist, registries);
             return data;
@@ -166,9 +166,10 @@ public class CellDataSavedData extends SavedData {
             long ruleCount = (long) tags.size() + (long) mods.size();
             infiniteCount += ruleCount;
             if (infiniteCount > 0) {
-                long add = infiniteCount * INFINITE_BYTES;
-                total += add;
-                if (total < 0) total = Long.MAX_VALUE;
+                BigInteger addBI = BigInteger.valueOf(infiniteCount)
+                        .multiply(BigInteger.valueOf(INFINITE_BYTES));
+                BigInteger sumBI = BigInteger.valueOf(total).add(addBI);
+                total = sumBI.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
             }
             return total;
         }
@@ -212,7 +213,10 @@ public class CellDataSavedData extends SavedData {
                 AEKey key = AEKey.fromTagGeneric(registries, e);
                 if (key == null) continue;
                 if (e.contains("#", Tag.TAG_BYTE_ARRAY)) {
-                    m.put(key, new BigInteger(e.getByteArray("#")));
+                    byte[] raw = e.getByteArray("#");
+                    if (raw.length > 0) {
+                        m.put(key, new BigInteger(raw));
+                    }
                 } else if (e.contains("#", Tag.TAG_LONG)) {
                     // 旧版 Long 格式兼容
                     m.put(key, BigInteger.valueOf(e.getLong("#")));

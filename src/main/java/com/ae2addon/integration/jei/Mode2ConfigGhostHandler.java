@@ -7,7 +7,6 @@ import mezz.jei.api.ingredients.ITypedIngredient;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Rect2i;
 import net.minecraft.world.item.ItemStack;
-import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.fluids.FluidStack;
 import net.neoforged.neoforge.network.PacketDistributor;
 
@@ -29,8 +28,8 @@ public class Mode2ConfigGhostHandler implements IGhostIngredientHandler<Mode2Con
         I ing = ingredient.getIngredient();
         // 物品 / 流体 / Mekanism 化学物（气体等；未装 Mekanism 时短路不命中）
         if (!(ing instanceof ItemStack) && !(ing instanceof FluidStack)
-                && !(ModList.get().isLoaded("mekanism")
-                        && ing instanceof mekanism.api.chemical.ChemicalStack)) {
+                && !(com.ae2addon.compat.MekanismGasCompat.isLoaded()
+                        && com.ae2addon.compat.MekanismChemCompat.isChemicalIngredient(ing))) {
             return targets;
         }
 
@@ -92,10 +91,8 @@ public class Mode2ConfigGhostHandler implements IGhostIngredientHandler<Mode2Con
                 // 流体：AEKey 直加白名单
                 PacketDistributor.sendToServer(new Mode2ConfigPacket(
                         appeng.api.stacks.AEFluidKey.of(fluid)));
-            } else if (ModList.get().isLoaded("mekanism")
-                    && ingredient instanceof mekanism.api.chemical.ChemicalStack chemical) {
-                // 化学物（气体等）：AEKey 直加白名单
-                var key = com.ae2addon.compat.MekanismChemCompat.keyOfChemical(chemical);
+            } else if (com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+                var key = com.ae2addon.compat.MekanismChemCompat.keyOfChemicalObject(ingredient);
                 if (key != null) {
                     PacketDistributor.sendToServer(new Mode2ConfigPacket(key));
                 }

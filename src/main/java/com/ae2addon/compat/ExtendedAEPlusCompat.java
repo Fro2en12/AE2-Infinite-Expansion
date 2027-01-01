@@ -39,8 +39,9 @@ public final class ExtendedAEPlusCompat {
         if (!isLoaded()) {
             return null;
         }
-        return BuiltInRegistries.ITEM.get(
+        Item item = BuiltInRegistries.ITEM.get(
                 ResourceLocation.fromNamespaceAndPath("extendedae_plus", "channel_card"));
+        return item == net.minecraft.world.item.Items.AIR ? null : item;
     }
 
     /** 虚拟合成卡物品（注册表查询，未装返回 null）。 */
@@ -48,8 +49,9 @@ public final class ExtendedAEPlusCompat {
         if (!isLoaded()) {
             return null;
         }
-        return BuiltInRegistries.ITEM.get(
+        Item item = BuiltInRegistries.ITEM.get(
                 ResourceLocation.fromNamespaceAndPath("extendedae_plus", "virtual_crafting_card"));
+        return item == net.minecraft.world.item.Items.AIR ? null : item;
     }
 
     /**
@@ -81,7 +83,7 @@ public final class ExtendedAEPlusCompat {
                 channel = com.extendedae_plus.ae.items.ChannelCardItem.getChannel(cardStack);
             }
             try {
-                if (channel < 0) {
+                if (channel <= 0) {
                     disconnect();
                     return;
                 }

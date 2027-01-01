@@ -260,35 +260,44 @@ public class IntegratedCPUPreviewWidget implements IRecipeWidget, IJeiInputHandl
 
     @Override
     public boolean handleInput(double mouseX, double mouseY, IJeiUserInput input) {
-        // JEI 传入的是屏幕绝对坐标，转换为 widget 相对坐标（按钮位置是相对 position 的）
+        if (input.getKey().getType() != com.mojang.blaze3d.platform.InputConstants.Type.MOUSE
+                || input.getKey().getValue() != org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+            return false;
+        }
         int x = (int) (mouseX - position.x());
         int y = (int) (mouseY - position.y());
+        boolean simulate = input.isSimulate();
 
-        // < 按钮（左旋转 90°）
         if (isInside(x, y, 8, 8, 24, 16)) {
-            rotationDeg = (rotationDeg + 90) % 360;
-            autoRotate = false;
+            if (!simulate) {
+                rotationDeg = (rotationDeg + 90) % 360;
+                autoRotate = false;
+            }
             return true;
         }
-        // > 按钮（右旋转 90°）
         if (isInside(x, y, 32, 8, 24, 16)) {
-            rotationDeg = (rotationDeg - 90 + 360) % 360;
-            autoRotate = false;
+            if (!simulate) {
+                rotationDeg = (rotationDeg - 90 + 360) % 360;
+                autoRotate = false;
+            }
             return true;
         }
-        // 层切换 < >（第二排）
         if (isInside(x, y, 8, 26, 24, 16)) {
-            currentLayer = currentLayer <= -1 ? 4 : currentLayer - 1;
-            if (currentLayer < -1) currentLayer = 4;
+            if (!simulate) {
+                currentLayer = currentLayer <= -1 ? 4 : currentLayer - 1;
+            }
             return true;
         }
         if (isInside(x, y, 32, 26, 24, 16)) {
-            currentLayer = currentLayer >= 4 ? -1 : currentLayer + 1;
+            if (!simulate) {
+                currentLayer = currentLayer >= 4 ? -1 : currentLayer + 1;
+            }
             return true;
         }
-        // 点击空白恢复自动旋转
         if (isInside(x, y, 0, 0, 140, 110)) {
-            autoRotate = true;
+            if (!simulate) {
+                autoRotate = true;
+            }
             return true;
         }
         return false;
