@@ -50,8 +50,9 @@ public final class AppFluxPowerCompat {
         if (!isLoaded()) {
             return null;
         }
-        return BuiltInRegistries.ITEM.get(
+        var item = BuiltInRegistries.ITEM.get(
                 ResourceLocation.fromNamespaceAndPath("appflux", "induction_card"));
+        return item == net.minecraft.world.item.Items.AIR ? null : item;
     }
 
     /** 给机器充能（多轮，可配单轮上限）：网络 FE → 机器能量槽；返回本次实际传输 FE。 */
@@ -142,8 +143,12 @@ public final class AppFluxPowerCompat {
             if (extracted <= 0) {
                 return 0;
             }
-            machine.receiveEnergy(extracted, false);
-            return extracted;
+            int received = machine.receiveEnergy(extracted, false);
+            int excess = extracted - received;
+            if (excess > 0 && networkEnergy.canReceive()) {
+                networkEnergy.receiveEnergy(excess, false);
+            }
+            return Math.max(0, received);
         } catch (RuntimeException ignored) {
             return 0;
         }

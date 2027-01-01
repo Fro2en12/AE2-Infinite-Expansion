@@ -124,6 +124,8 @@ public interface FeederHost {
 
     void setActiveFeed(boolean v);
 
+    void setActiveMarkerFeed(boolean v);
+
     void setExtractSide(RelativeSide side);
 
     Map<AEKey, Long> markerTargetsSnapshot();

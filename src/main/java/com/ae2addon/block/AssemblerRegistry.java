@@ -33,6 +33,10 @@ public final class AssemblerRegistry {
         ACTIVE.remove(blockEntity);
     }
 
+    public static void clear() {
+        ACTIVE.clear();
+    }
+
     /**
      * 查找服务某集成 CPU 的装配处理器模块。
      * 模块未建立 owner 时惰性重试关联（网格就绪延迟兜底）。

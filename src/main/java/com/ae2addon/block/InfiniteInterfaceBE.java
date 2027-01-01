@@ -79,6 +79,15 @@
 
         /** 当前 CPU 任务推送到本接口的材料归属：CPU簇 → 物品 → 数量。 */
         private final Map<Object, Map<AEKey, BigInteger>> pushedByCluster = new HashMap<>();
+        /** 仅记录已取消、待重试回退网络的簇（禁止把在途正常任务材料误退回网络）。 */
+        private final java.util.Set<Object> pendingReturnClusters = new java.util.HashSet<>();
+        /** 虚拟合成卡活跃链接跟踪（getRequestedJobs / jobStateChange 按 UUID 匹配）。 */
+        private final Map<java.util.UUID, appeng.api.networking.crafting.ICraftingLink> activeLinks = new HashMap<>();
+        private final Map<java.util.UUID, AEKey> linkToKey = new HashMap<>();
+
+        public static void clearActive() {
+            ACTIVE.clear();
+        }
 
         /**
          * 是否有同网格的无限接口声明了该样板（CPU mixin 全量推送判定用）。
@@ -130,7 +139,7 @@
             if (be.isRemoved()) {
                 continue;
             }
-            be.returnPushedForCluster(cluster);
+            be.scheduleReturnForCluster(cluster);
         }
     }
 
@@ -144,6 +153,7 @@
                 continue;
             }
             be.pushedByCluster.remove(cluster);
+            be.pendingReturnClusters.remove(cluster);
         }
     }
 
@@ -657,6 +667,7 @@
         Object pusher = com.ae2addon.crafting.CraftingCompat.currentPushingCluster;
         Map<AEKey, BigInteger> perCluster = null;
         if (pusher != null) {
+            pendingReturnClusters.remove(pusher);
             perCluster = pushedByCluster.computeIfAbsent(pusher, k -> new HashMap<>());
         }
         if (inputs != null) {
@@ -694,9 +705,18 @@
      *  ① pushedByCluster.remove 先删记账 → 拒收/断网时记账丢失、无处重试；
      *  ② storage==null 时仍扣蓄水池 → 材料凭空销毁；
      *  ③ 缺 inserted&lt;back 余额写回 / it.remove() 清理 / 「全退完才删簇账」。 */
+    private void scheduleReturnForCluster(Object cluster) {
+        if (pushedByCluster.containsKey(cluster)) {
+            pendingReturnClusters.add(cluster);
+            returnPushedForCluster(cluster);
+        }
+    }
+
     private void returnPushedForCluster(Object cluster) {
         Map<AEKey, BigInteger> pushed = pushedByCluster.get(cluster);
         if (pushed == null || pushed.isEmpty()) {
+            pushedByCluster.remove(cluster);
+            pendingReturnClusters.remove(cluster);
             return;
         }
         appeng.api.networking.IGrid grid = getMainNode().getGrid();
@@ -712,28 +732,27 @@
                     .min(BigInteger.valueOf(have))
                     .min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
             if (back <= 0) {
-                it.remove(); // 池里已无该料（已喂出/已退）：清记账防滞留重试空转
+                it.remove();
                 continue;
             }
             if (storage == null) {
-                // 断网：不退不扣，记账保留 → 周期重试（不丢料，2026-09-08 加固）
                 break;
             }
             long inserted = storage.insert(key, back, Actionable.MODULATE, actionSource);
             if (inserted > 0) {
                 subtractReservoir(key, inserted);
                 returned = returned.add(BigInteger.valueOf(inserted));
-                long remain = entry.getValue().subtract(BigInteger.valueOf(inserted)).longValue();
-                if (remain <= 0) {
-                    it.remove(); // 该 key 全部退完
+                BigInteger remain = entry.getValue().subtract(BigInteger.valueOf(inserted));
+                if (remain.signum() <= 0) {
+                    it.remove();
                 } else {
-                    entry.setValue(BigInteger.valueOf(remain)); // 部分退：记账保留余量
+                    entry.setValue(remain);
                 }
             }
-            // inserted == 0：网络拒收（满/瞬态），记账保留 → 周期重试
         }
         if (pushed.isEmpty()) {
-            pushedByCluster.remove(cluster); // 全部退完才删簇账
+            pushedByCluster.remove(cluster);
+            pendingReturnClusters.remove(cluster);
         }
         if (returned.signum() > 0) {
             setChanged();
@@ -744,18 +763,16 @@
         }
     }
 
-    /** 滞留回退重试：断网/拒收时没退完的簇记账，网格恢复后自动补退（每 20 tick）。
-     *  2026-09-20 上游同步（审计补漏 P0-2）：上游 @@ -665。 */
+    /** 滞留回退重试：仅重试已取消但断网/拒收尚未退完的簇。 */
     private void retryPendingReturns() {
-        if (pushedByCluster.isEmpty()) {
+        if (pendingReturnClusters.isEmpty()) {
             return;
         }
-        IGrid grid = getMainNode().getGrid();
-        if (grid == null) {
-            return; // 仍断网，等下次
+        if (getMainNode().getGrid() == null) {
+            return;
         }
-        for (Object cluster : new java.util.ArrayList<>(pushedByCluster.keySet())) {
-            returnPushedForCluster(cluster); // 保留的记账会重试，退完自动删
+        for (Object cluster : new java.util.ArrayList<>(pendingReturnClusters)) {
+            returnPushedForCluster(cluster);
         }
     }
 
@@ -787,6 +804,12 @@
     @Override
     public boolean activeMarkerFeed() {
         return activeMarkerFeed;
+    }
+
+    @Override
+    public void setActiveMarkerFeed(boolean v) {
+        this.activeMarkerFeed = v;
+        setChanged();
     }
 
     @Override
@@ -875,7 +898,8 @@
                 stuck++; // 网络拒收（满/不可存）→ 留在蓄水池待下次
             }
         }
-        pushedByCluster.clear(); // 手动全退：簇推送记账作废，防 CPU cancel 二次回退
+        pushedByCluster.clear();
+        pendingReturnClusters.clear();
         if (returned.signum() > 0) {
             setChanged();
             com.ae2addon.AE2Addon.LOGGER.info(
@@ -1054,7 +1078,7 @@
                     }
                     // 从蓄水池扣对应流体（管道从侧面抽流体缓存）
                     var key = appeng.api.stacks.AEFluidKey.of(resource.getFluid());
-                    if (key == null) {
+                    if (key == null || pendingNetworkKeys.contains(key)) {
                         return net.neoforged.neoforge.fluids.FluidStack.EMPTY;
                     }
                     long have = reservoirAmount(key);
@@ -1080,7 +1104,7 @@
                     if (best == null) {
                         return net.neoforged.neoforge.fluids.FluidStack.EMPTY;
                     }
-                    long take = Math.min(best.getValue().longValue(), maxDrain);
+                    long take = best.getValue().min(BigInteger.valueOf(maxDrain)).longValue();
                     if (take <= 0) {
                         return net.neoforged.neoforge.fluids.FluidStack.EMPTY;
                     }
@@ -1098,7 +1122,8 @@
         Map.Entry<AEKey, BigInteger> best = null;
         for (var entry : reservoir.entrySet()) {
             if (!(entry.getKey() instanceof appeng.api.stacks.AEFluidKey)
-                    || entry.getValue().signum() <= 0) {
+                    || entry.getValue().signum() <= 0
+                    || pendingNetworkKeys.contains(entry.getKey())) {
                 continue;
             }
             if (best == null || entry.getValue().compareTo(best.getValue()) > 0) {
@@ -1215,12 +1240,22 @@
     private void onUpgradesChanged() {
         // 容量卡强制上限 4（双保险；容器过滤失效时兜底）
         var capCard = appeng.core.definitions.AEItems.CAPACITY_CARD.asItem();
-        if (upgrades.getInstalledUpgrades(capCard) > 4) {
-            for (int i = 0; i < upgrades.size(); i++) {
-                if (upgrades.getStackInSlot(i).getItem() == capCard) {
-                    upgrades.setItemDirect(i, net.minecraft.world.item.ItemStack.EMPTY);
+        while (upgrades.getInstalledUpgrades(capCard) > 4) {
+            boolean removedAny = false;
+            for (int i = upgrades.size() - 1; i >= 0; i--) {
+                ItemStack stack = upgrades.getStackInSlot(i);
+                if (stack.getItem() == capCard) {
+                    ItemStack excess = stack.copy();
+                    upgrades.setItemDirect(i, ItemStack.EMPTY);
+                    if (level != null && !level.isClientSide) {
+                        net.minecraft.world.level.block.Block.popResource(level, worldPosition, excess);
+                    }
+                    removedAny = true;
                     break;
                 }
+            }
+            if (!removedAny) {
+                break;
             }
         }
         setChanged();
@@ -1325,7 +1360,7 @@
         if ((lvl.getGameTime() & 0x3F) == 0 && hasChannelCard()) {
             updateChannelLink(); // 每 3 秒刷新无线链路（主端变动/延迟连接）
         }
-        if ((lvl.getGameTime() & 19) == 0) {
+        if ((lvl.getGameTime() % 20) == 0) {
             currentFeedRate = rateWindowFed;
             rateWindowFed = 0;
             currentRejectRate = rejectWindow;
@@ -1403,7 +1438,7 @@
             } else if (key instanceof AEFluidKey
                     || com.ae2addon.compat.MekanismGasCompat.isFeedable(key)) {
                 // 流体/气体提取失败诊断（节流：每 100 次打一条）
-                if ((++restockFailCount & 99) == 0) {
+                if ((++restockFailCount % 100) == 0) {
                     com.ae2addon.AE2Addon.LOGGER.warn(
                             "[ae2addon][feeder] 补货提取失败: key={} 想要={} 网络无该流体/气体？",
                             key, want);
@@ -1466,9 +1501,17 @@
                         }
                         if (level != null && level.getServer() != null) {
                             level.getServer().execute(() -> {
+                                if (isRemoved() || getMainNode().getGrid() == null) {
+                                    return;
+                                }
                                 try {
                                     var result = service.submitJob(plan, this, null, false, actionSource);
                                     if (result != null && result.successful()) {
+                                        if (result.link() != null && result.link().getCraftingID() != null) {
+                                            var id = result.link().getCraftingID();
+                                            activeLinks.put(id, result.link());
+                                            linkToKey.put(id, key);
+                                        }
                                         com.ae2addon.AE2Addon.LOGGER.info(
                                                 "[ae2addon][feeder] 虚拟合成卡: 提交合成 {} x{}",
                                                 key, plan.bytes());
@@ -1495,7 +1538,7 @@
 
     @Override
     public com.google.common.collect.ImmutableSet<appeng.api.networking.crafting.ICraftingLink> getRequestedJobs() {
-        return com.google.common.collect.ImmutableSet.of();
+        return com.google.common.collect.ImmutableSet.copyOf(activeLinks.values());
     }
 
     @Override
@@ -1510,11 +1553,18 @@
 
     @Override
     public void jobStateChange(appeng.api.networking.crafting.ICraftingLink link) {
-        // 合成结束/取消：清冷却，允许稍后重试
         if (link != null && link.getCraftingID() != null) {
-            craftingRequests.entrySet().removeIf(e ->
-                    e.getKey().toString().equals(link.getCraftingID().toString()));
+            if (link.isDone() || link.isCanceled()) {
+                var id = link.getCraftingID();
+                activeLinks.remove(id);
+                AEKey k = linkToKey.remove(id);
+                if (k != null) {
+                    craftingRequests.remove(k);
+                }
+            }
         } else {
+            activeLinks.clear();
+            linkToKey.clear();
             craftingRequests.clear();
         }
     }
@@ -1576,10 +1626,12 @@
                 continue;
             }
             // 气体容器（气罐/气桶）→ 标记内部气体
-            AEKey gasKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(stack);
-            if (gasKey != null) {
-                keys.add(gasKey);
-                continue;
+            if (com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+                AEKey gasKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(stack);
+                if (gasKey != null) {
+                    keys.add(gasKey);
+                    continue;
+                }
             }
             AEItemKey key = AEItemKey.of(stack);
             if (key != null) {
@@ -1641,10 +1693,12 @@
         // 流体 handler：前脸优先，找不到遍历机器所有面（部分机器输入面配置不同）
         IFluidHandler fluidHandler = findFluidHandler(target, front.getOpposite());
         int slots = handler == null ? 0 : handler.getSlots();
-        if (slots <= 0 && fluidHandler == null) {
+        boolean hasChem = com.ae2addon.compat.MekanismGasCompat.isLoaded()
+                && com.ae2addon.compat.MekanismChemCompat.hasChemicalHandler(target, front.getOpposite());
+        if (slots <= 0 && fluidHandler == null && !hasChem) {
             if (!feederDiagLogged) {
                 feederDiagLogged = true;
-                logFeederStatus("启动(无IItemHandler/无IFluidHandler)");
+                logFeederStatus("启动(无IItemHandler/无IFluidHandler/无IChemicalHandler)");
             }
             return;
         }
@@ -1667,7 +1721,8 @@
             return;
         }
         // 速度卡：每张喂出预算 ×2（最高 ×4）
-        int budget = Math.min(feedBudgetValue(), 1_000_000);
+        int mult = 1 << Math.min(speedCards(), 2);
+        int budget = (int) Math.min((long) Math.max(1, feedBudgetValue()) * mult, 1_000_000);
         int perItemBudget = Math.max(1, budget / feedable);
         int totalBudget = budget;
         long fedAll = 0;
@@ -2000,7 +2055,8 @@
     private Map.Entry<AEKey, BigInteger> largestItem() {
         Map.Entry<AEKey, BigInteger> best = null;
         for (var entry : reservoir.entrySet()) {
-            if (!(entry.getKey() instanceof AEItemKey) || entry.getValue().signum() <= 0) {
+            if (!(entry.getKey() instanceof AEItemKey) || entry.getValue().signum() <= 0
+                    || pendingNetworkKeys.contains(entry.getKey())) {
                 continue;
             }
             if (best == null
@@ -2187,17 +2243,16 @@
                 if (patternKeys.contains(gone)) {
                     continue; // 样板喂料中的材料不退（2026-09-02：防取消标记误退喂料致机器断料）
                 }
-                if (storage == null) {
-                    continue; // 断网：不从蓄水池摘除（留作缓存，等网络回来再退；不丢料）
+                if (pendingNetworkKeys.contains(gone) || storage == null) {
+                    continue;
                 }
                 java.math.BigInteger amount = reservoir.remove(gone);
                 if (amount != null && amount.signum() > 0) {
                     try {
                         long back = amount.min(java.math.BigInteger.valueOf(Long.MAX_VALUE)).longValue();
                         long inserted = storage.insert(gone, back, Actionable.MODULATE, actionSource);
-                        if (inserted < back) {
-                            // 网络空间不足：未退回部分放回蓄水池，不丢（2026-09-02）
-                            java.math.BigInteger left = java.math.BigInteger.valueOf(back - inserted);
+                        java.math.BigInteger left = amount.subtract(java.math.BigInteger.valueOf(inserted));
+                        if (left.signum() > 0) {
                             reservoir.merge(gone, left, java.math.BigInteger::add);
                         }
                         com.ae2addon.AE2Addon.LOGGER.info(
@@ -2240,10 +2295,12 @@
                 markByKey(markerIndex, AEFluidKey.of(contained.get()));
                 return true;
             }
-            AEKey gasKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(carried);
-            if (gasKey != null) {
-                markByKey(markerIndex, gasKey);
-                return true;
+            if (com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+                AEKey gasKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(carried);
+                if (gasKey != null) {
+                    markByKey(markerIndex, gasKey);
+                    return true;
+                }
             }
         }
         // 普通物品 / 左键：一律标记本体（WrappedGenericStack，不占用真实物品）
@@ -2288,23 +2345,54 @@
                 drops.add(stack);
             }
         }
-        // 配置（标记/目标/开关/方向）写入掉落的方块本体，重放自动恢复
-        for (ItemStack drop : drops) {
-            if (drop.getItem() == com.ae2addon.init.ModItems.INFINITE_INTERFACE_ITEM.get()) {
-                writeConfigToStack(drop, level.registryAccess());
-                break;
-            }
-        }
     }
 
-    /**
-     * 配置写入掉落方块 NBT（2026-08-28 sensei）：标记槽/缓存目标/开关/抽取方向
-     * 随方块掉落，重新放置自动恢复（loadAdditional 同键读取）。
-     * 蓄水池缓存不进 NBT（属于网络/CPU，防刷）。
-     */
-    private void writeConfigToStack(ItemStack stack, net.minecraft.core.HolderLookup.Provider registries) {
-        // 1.21：getOrCreateTag 已移除，自定义 NBT 走 DataComponents.CUSTOM_DATA（读写后写回）
-        CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+    @Override
+    public void clearContent() {
+        patternInv.clearContent();
+        for (int i = 0; i < upgrades.size(); i++) {
+            upgrades.setItemDirect(i, ItemStack.EMPTY);
+        }
+        patternDirty = true;
+        patterns = List.of();
+    }
+
+    @Override
+    public void exportSettings(appeng.util.SettingsFrom from,
+            net.minecraft.core.component.DataComponentMap.Builder builder,
+            @Nullable net.minecraft.world.entity.player.Player player) {
+        super.exportSettings(from, builder, player);
+        if (from != appeng.util.SettingsFrom.DISMANTLE_ITEM || level == null) {
+            return;
+        }
+        CompoundTag tag = new CompoundTag();
+        writeConfigToTag(tag, level.registryAccess());
+        builder.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+    }
+
+    @Override
+    public void importSettings(appeng.util.SettingsFrom from,
+            net.minecraft.core.component.DataComponentMap input,
+            @Nullable net.minecraft.world.entity.player.Player player) {
+        super.importSettings(from, input, player);
+        if (from != appeng.util.SettingsFrom.DISMANTLE_ITEM) {
+            return;
+        }
+        CustomData data = input.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY);
+        if (data.isEmpty()) {
+            return;
+        }
+        net.minecraft.core.HolderLookup.Provider registries = level != null
+                ? level.registryAccess()
+                : (player != null ? player.level().registryAccess() : null);
+        if (registries == null) {
+            return;
+        }
+        readConfigFromTag(data.copyTag(), registries);
+        setChanged();
+    }
+
+    private void writeConfigToTag(CompoundTag tag, net.minecraft.core.HolderLookup.Provider registries) {
         ListTag markerList = new ListTag();
         for (int i = 0; i < markerInv.getContainerSize(); i++) {
             ItemStack st = markerInv.getItem(i);
@@ -2331,10 +2419,54 @@
         tag.putLong("pStockTarget", pStockTarget);
         tag.putInt("pRestockInterval", pRestockInterval);
         tag.putInt("pFeedBudget", pFeedBudget);
-        tag.putLong("pStockTarget", pStockTarget);
-        tag.putInt("pRestockInterval", pRestockInterval);
-        tag.putInt("pFeedBudget", pFeedBudget);
-        stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+    }
+
+    private void readConfigFromTag(CompoundTag tag, net.minecraft.core.HolderLookup.Provider registries) {
+        ListTag markerList = tag.getList("markers", Tag.TAG_COMPOUND);
+        markerInv.clearContent();
+        for (int i = 0; i < markerList.size(); i++) {
+            CompoundTag entry = markerList.getCompound(i);
+            ItemStack stack = ItemStack.parseOptional(registries, entry);
+            int slot = entry.getInt("Slot");
+            if (slot >= 0 && slot < markerInv.getContainerSize() && !stack.isEmpty()) {
+                markerInv.setItem(slot, stack);
+            }
+        }
+        if (tag.contains("activeExtract")) {
+            activeExtract = tag.getBoolean("activeExtract");
+        }
+        if (tag.contains("activeFeed")) {
+            activeFeed = tag.getBoolean("activeFeed");
+        }
+        if (tag.contains("activeMarkerFeed")) {
+            activeMarkerFeed = tag.getBoolean("activeMarkerFeed");
+        }
+        pStockTarget = tag.contains("pStockTarget") ? tag.getLong("pStockTarget") : -1;
+        pRestockInterval = tag.contains("pRestockInterval") ? tag.getInt("pRestockInterval") : -1;
+        pFeedBudget = tag.contains("pFeedBudget") ? tag.getInt("pFeedBudget") : -1;
+        if (tag.contains("extractSide")) {
+            try {
+                extractSide = appeng.api.orientation.RelativeSide.valueOf(tag.getString("extractSide"));
+            } catch (RuntimeException ignored) {
+                extractSide = appeng.api.orientation.RelativeSide.FRONT;
+            }
+        }
+        markerTargets.clear();
+        ListTag targetList = tag.getList("markerTargets", Tag.TAG_COMPOUND);
+        for (int i = 0; i < targetList.size(); i++) {
+            CompoundTag entry = targetList.getCompound(i);
+            try {
+                var stack = ItemStack.parseOptional(registries, entry.getCompound("Key"));
+                AEKey wrapped = null;
+                if (stack.getItem() instanceof appeng.items.misc.WrappedGenericStack wgs) {
+                    wrapped = wgs.unwrapWhat(stack);
+                }
+                if (wrapped != null) {
+                    markerTargets.put(wrapped, entry.getLong("Target"));
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
     }
 
     private void onPatternsChanged() {
@@ -2487,7 +2619,30 @@
         @Override
         public mekanism.api.chemical.ChemicalStack insertChemical(
                 mekanism.api.chemical.ChemicalStack resource, mekanism.api.Action action) {
-            return this.host.insertChemToNetwork(resource, action);
+            if (resource.isEmpty()) {
+                return resource;
+            }
+            IGrid grid = this.host.getMainNode().getGrid();
+            if (grid == null) {
+                return resource;
+            }
+            try {
+                AEKey key = com.ae2addon.compat.MekanismChemCompat.keyOfChemical(resource);
+                if (key == null) {
+                    return resource;
+                }
+                long inserted = grid.getStorageService().getInventory().insert(
+                        key, resource.getAmount(),
+                        action.simulate() ? Actionable.SIMULATE : Actionable.MODULATE,
+                        this.host.actionSource);
+                long rest = resource.getAmount() - inserted;
+                if (rest > 0 && !action.simulate()) {
+                    this.host.cacheForNetwork(key, rest);
+                }
+                return mekanism.api.chemical.ChemicalStack.EMPTY;
+            } catch (RuntimeException e) {
+                return resource;
+            }
         }
 
         @Override
@@ -2520,60 +2675,24 @@
         @Override
         public mekanism.api.chemical.ChemicalStack extractChemical(
                 mekanism.api.chemical.ChemicalStack stack, mekanism.api.Action action) {
-            return this.host.extractChemFromReservoir(stack, action);
-        }
-    }
-
-    /** 化学物塞入网络入口 → 直接进网络（返回剩余；Mekanism 10.7 统一化学物）。 */
-    private mekanism.api.chemical.ChemicalStack insertChemToNetwork(
-            mekanism.api.chemical.ChemicalStack resource, mekanism.api.Action action) {
-        if (resource.isEmpty()) {
-            return resource;
-        }
-        IGrid grid = getMainNode().getGrid();
-        if (grid == null) {
-            return resource;
-        }
-        try {
-            AEKey key = com.ae2addon.compat.MekanismChemCompat.keyOfChemical(resource);
-            if (key == null) {
-                return resource;
+            if (stack.isEmpty()) {
+                return stack;
             }
-            long inserted = grid.getStorageService().getInventory().insert(
-                    key, resource.getAmount(),
-                    action.simulate() ? Actionable.SIMULATE : Actionable.MODULATE,
-                    actionSource);
-            // 网络空间不足的余量：收进蓄水池待入网缓存（等空间自动补送），不拒收（2026-09-02 上游同步）
-            long rest = resource.getAmount() - inserted;
-            if (rest > 0 && !action.simulate()) {
-                cacheForNetwork(key, rest);
+            AEKey key = com.ae2addon.compat.MekanismChemCompat.keyOfChemical(stack);
+            if (key == null || this.host.pendingNetworkKeys.contains(key)) {
+                return mekanism.api.chemical.ChemicalStack.EMPTY;
             }
-            return mekanism.api.chemical.ChemicalStack.EMPTY; // 全接收（入网 + 缓存）
-        } catch (RuntimeException e) {
-            return resource;
+            long have = this.host.reservoirAmount(key);
+            long take = Math.min(have, stack.getAmount());
+            if (take <= 0) {
+                return mekanism.api.chemical.ChemicalStack.EMPTY;
+            }
+            if (!action.simulate()) {
+                this.host.subtractReservoir(key, take);
+                this.host.setChanged();
+            }
+            return stack.copyWithAmount(take);
         }
-    }
-
-    /** 按指定化学物从蓄水池抽取（返回抽出的 stack；Mekanism 10.7 统一化学物）。 */
-    private mekanism.api.chemical.ChemicalStack extractChemFromReservoir(
-            mekanism.api.chemical.ChemicalStack stack, mekanism.api.Action action) {
-        if (stack.isEmpty()) {
-            return stack;
-        }
-        AEKey key = com.ae2addon.compat.MekanismChemCompat.keyOfChemical(stack);
-        if (key == null) {
-            return stack;
-        }
-        long have = reservoirAmount(key);
-        long take = Math.min(have, stack.getAmount());
-        if (take <= 0) {
-            return mekanism.api.chemical.ChemicalStack.EMPTY;
-        }
-        if (!action.simulate()) {
-            subtractReservoir(key, take);
-            setChanged();
-        }
-        return stack.copyWithAmount(take);
     }
 
     // （Mekanism 10.7 统一后不再分 INFUSION/PIGMENT/SLURRY handler；
@@ -2582,9 +2701,13 @@
     /** 蓄水池中数量最多的化学物（Mekanism 10.7 统一化学物；侧面抽取预览/通用抽取用）。 */
     private Map.Entry<AEKey, BigInteger> largestChemical() {
         Map.Entry<AEKey, BigInteger> best = null;
+        if (!com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+            return null;
+        }
         for (var entry : reservoir.entrySet()) {
-            if (com.ae2addon.compat.MekanismChemCompat.mekKeyOf(entry.getKey()) == null
-                    || entry.getValue().signum() <= 0) {
+            if (pendingNetworkKeys.contains(entry.getKey())
+                    || entry.getValue().signum() <= 0
+                    || com.ae2addon.compat.MekanismChemCompat.mekKeyOf(entry.getKey()) == null) {
                 continue;
             }
             if (best == null || entry.getValue().compareTo(best.getValue()) > 0) {
@@ -2625,13 +2748,9 @@
      * 化学能力入口（Mekanism 10.7 统一 CHEMICAL），仅供 registerBlockEntity 的
      * 工厂 lambda 调用。cap 为 Capabilities.CHEMICAL.block()。
      */
-    public Object getChemHandler(@Nullable Direction side, BlockCapability<?, Direction> cap) {
-        if (cap == mekanism.common.capabilities.Capabilities.CHEMICAL.block()) {
-            // 惰性创建（2026-09-20 上游同步：审计补漏 P0-6）——本方法仅被 AE2Addon
-            // 的 isLoaded 守卫分支调用，未加载 Mekanism 时永不执行到这里
-            return chemHandler();
-        }
-        return null;
+    @Nullable
+    public Object getChemHandler() {
+        return chemHandler();
     }
 
     /**
@@ -2821,8 +2940,12 @@
                 markerInv.setItem(slot, stack);
             }
         }
-        activeExtract = tag.getBoolean("activeExtract");
-        activeFeed = tag.getBoolean("activeFeed");
+        if (tag.contains("activeExtract")) {
+            activeExtract = tag.getBoolean("activeExtract");
+        }
+        if (tag.contains("activeFeed")) {
+            activeFeed = tag.getBoolean("activeFeed");
+        }
         if (tag.contains("activeMarkerFeed")) {
             activeMarkerFeed = tag.getBoolean("activeMarkerFeed");
         }

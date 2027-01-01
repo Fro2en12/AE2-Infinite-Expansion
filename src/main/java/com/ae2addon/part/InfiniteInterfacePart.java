@@ -211,11 +211,15 @@ public class InfiniteInterfacePart extends AEBasePart
 
     /** CPU 任务推送到本面板的材料归属：CPU簇 → 物品 → 数量。 */
     private final Map<Object, Map<AEKey, BigInteger>> pushedByCluster = new HashMap<>();
+    /** 仅记录已取消、待重试回退网络的簇。 */
+    private final Set<Object> pendingReturnClusters = new HashSet<>();
 
     // ── 虚拟合成卡 ──
 
     /** key → 上次发起合成请求的 gameTime（防重复请求节流）。 */
     private final Map<AEKey, Long> craftingRequests = new HashMap<>();
+    private final Map<java.util.UUID, appeng.api.networking.crafting.ICraftingLink> activeLinks = new HashMap<>();
+    private final Map<java.util.UUID, AEKey> linkToKey = new HashMap<>();
     /** 同 key 合成请求冷却（tick；5 秒，与方块版一致）。 */
     private static final long CRAFT_COOLDOWN = 100;
 
@@ -303,6 +307,16 @@ public class InfiniteInterfacePart extends AEBasePart
         if (side == null) {
             return null;
         }
+        if (side.getAxis().isVertical()) {
+            return switch (rel) {
+                case FRONT -> side;
+                case BACK -> side.getOpposite();
+                case LEFT -> Direction.WEST;
+                case RIGHT -> Direction.EAST;
+                case TOP -> side == Direction.UP ? Direction.NORTH : Direction.SOUTH;
+                case BOTTOM -> side == Direction.UP ? Direction.SOUTH : Direction.NORTH;
+            };
+        }
         return switch (rel) {
             case FRONT -> side;
             case BACK -> side.getOpposite();
@@ -336,7 +350,7 @@ public class InfiniteInterfacePart extends AEBasePart
         if ((t & 0x3F) == 0) {
             updateChannelLink(); // 每 3 秒刷新无线链路（主端变动/延迟连接）
         }
-        if ((t & 19) == 0) {
+        if ((t % 20) == 0) {
             currentFeedRate = rateWindowFed;
             rateWindowFed = 0;
             currentRejectRate = rejectWindow;
@@ -375,6 +389,7 @@ public class InfiniteInterfacePart extends AEBasePart
         Object pusher = com.ae2addon.crafting.CraftingCompat.currentPushingCluster;
         Map<AEKey, BigInteger> perCluster = null;
         if (pusher != null) {
+            pendingReturnClusters.remove(pusher);
             perCluster = pushedByCluster.computeIfAbsent(pusher, k -> new HashMap<>());
         }
         long inputTypes = 0;
@@ -419,9 +434,18 @@ public class InfiniteInterfacePart extends AEBasePart
     // ── CPU 任务取消回退（与方块版 BE 同一触发链） ──
 
     /** 取消回退：把指定 CPU 簇推送、尚未喂出的材料插回网络（不丢料加固）。 */
+    private void scheduleReturnForCluster(Object cluster) {
+        if (pushedByCluster.containsKey(cluster)) {
+            pendingReturnClusters.add(cluster);
+            returnPushedForCluster(cluster);
+        }
+    }
+
     private void returnPushedForCluster(Object cluster) {
         Map<AEKey, BigInteger> pushed = pushedByCluster.get(cluster);
         if (pushed == null || pushed.isEmpty()) {
+            pushedByCluster.remove(cluster);
+            pendingReturnClusters.remove(cluster);
             return;
         }
         IGrid grid = getMainNode().getGrid();
@@ -435,55 +459,55 @@ public class InfiniteInterfacePart extends AEBasePart
             long back = entry.getValue().min(BigInteger.valueOf(have))
                     .min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
             if (back <= 0) {
-                it.remove(); // 池里已无该料：清记账防滞留重试空转
+                it.remove();
                 continue;
             }
             if (storage == null) {
-                // 断网：不退不扣，记账保留 → 周期重试（不丢料）
                 break;
             }
             long inserted = storage.insert(key, back, Actionable.MODULATE, actionSource);
             if (inserted > 0) {
                 subtractReservoir(key, inserted);
                 returned = returned.add(BigInteger.valueOf(inserted));
-                long remain = entry.getValue().subtract(BigInteger.valueOf(inserted)).longValue();
-                if (remain <= 0) {
-                    it.remove(); // 该 key 全部退完
+                BigInteger remain = entry.getValue().subtract(BigInteger.valueOf(inserted));
+                if (remain.signum() <= 0) {
+                    it.remove();
                 } else {
-                    entry.setValue(BigInteger.valueOf(remain)); // 部分退：记账保留余量
+                    entry.setValue(remain);
                 }
             }
-            // inserted == 0：网络拒收（满/瞬态），记账保留 → 周期重试
         }
         if (pushed.isEmpty()) {
-            pushedByCluster.remove(cluster); // 全部退完才删簇账
+            pushedByCluster.remove(cluster);
+            pendingReturnClusters.remove(cluster);
         }
         if (returned.signum() > 0) {
             setChanged();
         }
     }
 
-    /** 滞留回退重试：断网/拒收时没退完的簇记账，网格恢复后自动补退（每 20 tick）。 */
+    /** 滞留回退重试：仅重试已取消但断网/拒收尚未退完的簇。 */
     private void retryPendingReturns() {
-        if (pushedByCluster.isEmpty()) {
+        if (pendingReturnClusters.isEmpty()) {
             return;
         }
         if (getMainNode().getGrid() == null) {
-            return; // 仍断网，等下次
+            return;
         }
-        for (Object cluster : new ArrayList<>(pushedByCluster.keySet())) {
-            returnPushedForCluster(cluster); // 保留的记账会重试，退完自动删
+        for (Object cluster : new ArrayList<>(pendingReturnClusters)) {
+            returnPushedForCluster(cluster);
         }
     }
 
     /** 新任务开始：清空该簇归属记录（材料保留在面板，正常交付语义）。 */
     private void resetPushedForCluster(Object cluster) {
         pushedByCluster.remove(cluster);
+        pendingReturnClusters.remove(cluster);
     }
 
     /** 供方块版静态取消回退遍历调用（面板形态与方块形态共用同一 CPU 取消链）。 */
     public void returnPushedForClusterPublic(Object cluster) {
-        returnPushedForCluster(cluster);
+        scheduleReturnForCluster(cluster);
     }
 
     /** 供方块版静态重置遍历调用。 */
@@ -518,7 +542,8 @@ public class InfiniteInterfacePart extends AEBasePart
                 stuck++; // 网络拒收（满/不可存）→ 留在蓄水池待下次
             }
         }
-        pushedByCluster.clear(); // 手动全退：簇推送记账作废，防 CPU cancel 二次回退
+        pushedByCluster.clear();
+        pendingReturnClusters.clear();
         if (returned.signum() > 0) {
             setChanged();
             AE2Addon.LOGGER.info(
@@ -687,10 +712,12 @@ public class InfiniteInterfacePart extends AEBasePart
                 }
             }
             // ③ 化学物容器（气罐/气桶）→ 标记内部化学物（Mekanism 可选集成）
-            AEKey chemKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(stack);
-            if (chemKey != null) {
-                keys.add(chemKey);
-                continue;
+            if (com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+                AEKey chemKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(stack);
+                if (chemKey != null) {
+                    keys.add(chemKey);
+                    continue;
+                }
             }
             // ④ 普通物品本体
             AEItemKey itemKey = AEItemKey.of(stack);
@@ -765,8 +792,10 @@ public class InfiniteInterfacePart extends AEBasePart
         IItemHandler handler = findItemHandler(target, machineSide);
         IFluidHandler fluidHandler = findFluidHandler(target, machineSide);
         int slots = handler == null ? 0 : handler.getSlots();
-        if (slots <= 0 && fluidHandler == null) {
-            return; // 机器无物品/流体入口（化学物路径单独尝试）
+        boolean hasChem = com.ae2addon.compat.MekanismGasCompat.isLoaded()
+                && com.ae2addon.compat.MekanismChemCompat.hasChemicalHandler(target, machineSide);
+        if (slots <= 0 && fluidHandler == null && !hasChem) {
+            return;
         }
         // 可喂种类数（物品/流体/化学物并行轮转基数）：预算均分，所有种类同时推进
         int feedable = 0;
@@ -1229,9 +1258,17 @@ public class InfiniteInterfacePart extends AEBasePart
                         }
                         if (lvl.getServer() != null) {
                             lvl.getServer().execute(() -> {
+                                if (isRemoved() || getMainNode().getGrid() == null) {
+                                    return;
+                                }
                                 try {
                                     var result = service.submitJob(plan, this, null, false, actionSource);
                                     if (result != null && result.successful()) {
+                                        if (result.link() != null && result.link().getCraftingID() != null) {
+                                            var id = result.link().getCraftingID();
+                                            activeLinks.put(id, result.link());
+                                            linkToKey.put(id, key);
+                                        }
                                         AE2Addon.LOGGER.info(
                                                 "[ae2addon][feeder] 虚拟合成卡(part): 提交合成 {} x{}",
                                                 key, plan.bytes());
@@ -1257,7 +1294,7 @@ public class InfiniteInterfacePart extends AEBasePart
 
     @Override
     public com.google.common.collect.ImmutableSet<appeng.api.networking.crafting.ICraftingLink> getRequestedJobs() {
-        return com.google.common.collect.ImmutableSet.of();
+        return com.google.common.collect.ImmutableSet.copyOf(activeLinks.values());
     }
 
     @Override
@@ -1272,11 +1309,18 @@ public class InfiniteInterfacePart extends AEBasePart
 
     @Override
     public void jobStateChange(appeng.api.networking.crafting.ICraftingLink link) {
-        // 合成结束/取消：清冷却，允许稍后重试（与方块版一致）
         if (link != null && link.getCraftingID() != null) {
-            craftingRequests.entrySet().removeIf(e ->
-                    e.getKey().toString().equals(link.getCraftingID().toString()));
+            if (link.isDone() || link.isCanceled()) {
+                var id = link.getCraftingID();
+                activeLinks.remove(id);
+                AEKey k = linkToKey.remove(id);
+                if (k != null) {
+                    craftingRequests.remove(k);
+                }
+            }
         } else {
+            activeLinks.clear();
+            linkToKey.clear();
             craftingRequests.clear();
         }
     }
@@ -1310,12 +1354,23 @@ public class InfiniteInterfacePart extends AEBasePart
         // 2026-09-20 缺口修复（审查发现）：容量卡强制上限 4（双保险；容器过滤失效时兜底）
         // ——与方块版 onUpgradesChanged 同款处理
         var capCard = appeng.core.definitions.AEItems.CAPACITY_CARD.asItem();
-        if (upgrades.getInstalledUpgrades(capCard) > 4) {
-            for (int i = 0; i < upgrades.size(); i++) {
-                if (upgrades.getStackInSlot(i).getItem() == capCard) {
+        while (upgrades.getInstalledUpgrades(capCard) > 4) {
+            boolean removedAny = false;
+            for (int i = upgrades.size() - 1; i >= 0; i--) {
+                ItemStack stack = upgrades.getStackInSlot(i);
+                if (stack.getItem() == capCard) {
+                    ItemStack excess = stack.copy();
                     upgrades.setItemDirect(i, ItemStack.EMPTY);
+                    Level lvl = getLevel();
+                    if (lvl != null && !lvl.isClientSide) {
+                        net.minecraft.world.level.block.Block.popResource(lvl, getBlockPos(), excess);
+                    }
+                    removedAny = true;
                     break;
                 }
+            }
+            if (!removedAny) {
+                break;
             }
         }
         setChanged();
@@ -1541,10 +1596,12 @@ public class InfiniteInterfacePart extends AEBasePart
                 markByKey(markerIndex, AEFluidKey.of(contained.get()));
                 return true;
             }
-            AEKey chemKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(carried);
-            if (chemKey != null) {
-                markByKey(markerIndex, chemKey);
-                return true;
+            if (com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+                AEKey chemKey = com.ae2addon.compat.MekanismChemCompat.chemicalInContainer(carried);
+                if (chemKey != null) {
+                    markByKey(markerIndex, chemKey);
+                    return true;
+                }
             }
         }
         // 普通物品 / 左键：一律标记本体（WGS 虚拟标记，不占用真实物品）
@@ -1641,18 +1698,20 @@ public class InfiniteInterfacePart extends AEBasePart
                 if (patternKeys.contains(gone)) {
                     continue; // 样板喂料中的材料不退（防取消标记误退喂料致机器断料）
                 }
+                if (pendingNetworkKeys.contains(gone) || storage == null) {
+                    continue;
+                }
                 BigInteger amount = reservoir.remove(gone);
-                pendingNetworkKeys.remove(gone); // 缓存标记一并清（料已整笔处理）
-                if (amount != null && amount.signum() > 0 && storage != null) {
+                if (amount != null && amount.signum() > 0) {
                     try {
                         long back = amount.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
                         long inserted = storage.insert(gone, back, Actionable.MODULATE, actionSource);
-                        if (inserted < back) {
-                            // 网络空间不足：未退回部分放回蓄水池，不丢
-                            reservoir.merge(gone, BigInteger.valueOf(back - inserted), BigInteger::add);
+                        BigInteger left = amount.subtract(BigInteger.valueOf(inserted));
+                        if (left.signum() > 0) {
+                            reservoir.merge(gone, left, BigInteger::add);
                         }
                     } catch (RuntimeException ignored) {
-                        reservoir.merge(gone, amount, BigInteger::add); // 回滚防丢
+                        reservoir.merge(gone, amount, BigInteger::add);
                     }
                 }
             }
@@ -1766,6 +1825,12 @@ public class InfiniteInterfacePart extends AEBasePart
     @Override
     public boolean activeMarkerFeed() {
         return activeMarkerFeed;
+    }
+
+    @Override
+    public void setActiveMarkerFeed(boolean v) {
+        this.activeMarkerFeed = v;
+        setChanged();
     }
 
     @Override
@@ -1909,17 +1974,17 @@ public class InfiniteInterfacePart extends AEBasePart
         if (p.level().isClientSide) {
             return true; // 客户端只挡下手（服务端为准）
         }
-        boolean sneaking = p.isShiftKeyDown();
+        boolean sneaking = appeng.util.InteractionUtil.isInAlternateUseMode(p);
         // ① 手持升级卡：shift = 全插直到满，否则插一张（AE2 玩法）
         if (!held.isEmpty() && insertUpgradeCards(held, sneaking ? 0 : 1)) {
             return true;
         }
-        // ② 配置卡 / 内存卡：shift = 粘贴，否则 = 复制
+        // ② 配置卡 / 内存卡：遵循 AE2 惯例 shift+右键 = 复制，右键 = 粘贴
         if (held.getItem() instanceof com.ae2addon.item.ConfigCardItem
                 || held.getItem() instanceof appeng.items.tools.MemoryCardItem) {
             boolean handled = sneaking
-                    ? MemoryCardHelper.handlePaste(this, p, held)
-                    : MemoryCardHelper.handleCopy(this, p, held);
+                    ? MemoryCardHelper.handleCopy(this, p, held)
+                    : MemoryCardHelper.handlePaste(this, p, held);
             if (handled) {
                 return true;
             }
@@ -2279,7 +2344,8 @@ public class InfiniteInterfacePart extends AEBasePart
             }
             for (var entry : reservoir.entrySet()) {
                 if (entry.getValue().signum() <= 0
-                        || !(entry.getKey() instanceof AEItemKey itemKey)) {
+                        || !(entry.getKey() instanceof AEItemKey itemKey)
+                        || pendingNetworkKeys.contains(entry.getKey())) {
                     continue;
                 }
                 long take = entry.getValue()
@@ -2325,7 +2391,8 @@ public class InfiniteInterfacePart extends AEBasePart
     private Map.Entry<AEKey, BigInteger> largestFluid() {
         Map.Entry<AEKey, BigInteger> best = null;
         for (var entry : reservoir.entrySet()) {
-            if (!(entry.getKey() instanceof AEFluidKey) || entry.getValue().signum() <= 0) {
+            if (!(entry.getKey() instanceof AEFluidKey) || entry.getValue().signum() <= 0
+                    || pendingNetworkKeys.contains(entry.getKey())) {
                 continue;
             }
             if (best == null || entry.getValue().compareTo(best.getValue()) > 0) {
@@ -2398,7 +2465,7 @@ public class InfiniteInterfacePart extends AEBasePart
                 return FluidStack.EMPTY;
             }
             AEFluidKey key = AEFluidKey.of(resource.getFluid());
-            if (key == null) {
+            if (key == null || pendingNetworkKeys.contains(key)) {
                 return FluidStack.EMPTY;
             }
             // 从蓄水池扣对应流体（管道从侧面抽流体缓存）
@@ -2423,7 +2490,7 @@ public class InfiniteInterfacePart extends AEBasePart
             if (best == null) {
                 return FluidStack.EMPTY;
             }
-            long take = Math.min(best.getValue().longValue(), maxDrain);
+            long take = best.getValue().min(BigInteger.valueOf(maxDrain)).longValue();
             if (take <= 0) {
                 return FluidStack.EMPTY;
             }
@@ -2476,8 +2543,12 @@ public class InfiniteInterfacePart extends AEBasePart
     @Nullable
     private Map.Entry<AEKey, BigInteger> largestChemical() {
         Map.Entry<AEKey, BigInteger> best = null;
+        if (!com.ae2addon.compat.MekanismGasCompat.isLoaded()) {
+            return null;
+        }
         for (var entry : reservoir.entrySet()) {
             if (entry.getValue().signum() <= 0
+                    || pendingNetworkKeys.contains(entry.getKey())
                     || com.ae2addon.compat.MekanismChemCompat.mekKeyOf(entry.getKey()) == null) {
                 continue;
             }
@@ -2620,8 +2691,8 @@ public class InfiniteInterfacePart extends AEBasePart
                     return stack;
                 }
                 AEKey key = com.ae2addon.compat.MekanismChemCompat.keyOfChemical(stack);
-                if (key == null) {
-                    return stack;
+                if (key == null || this.host.pendingNetworkKeys.contains(key)) {
+                    return mekanism.api.chemical.ChemicalStack.EMPTY;
                 }
                 long take = Math.min(this.host.reservoirAmount(key), stack.getAmount());
                 if (take <= 0) {

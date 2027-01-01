@@ -42,27 +42,24 @@ import java.util.Objects;
  */
 public class IntegratedCPUBlock extends CraftingUnitBlock {
 
-    private static boolean BLOCK_ENTITY_CLASS_INIT = false;
-
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public IntegratedCPUBlock() {
         super(CraftingUnitType.STORAGE_256K);
-        // AEBaseEntityBlock 的 blockEntityClass 字段在 BlockEntityType 构造器中未被设置
-        // 必须通过反射设为 IntegratedCPUBE.class 以防 NPE
-        if (!BLOCK_ENTITY_CLASS_INIT) {
-            BLOCK_ENTITY_CLASS_INIT = true;
-            try {
-                var f = appeng.block.AEBaseEntityBlock.class.getDeclaredField("blockEntityClass");
-                f.setAccessible(true);
-                f.set(this, IntegratedCPUBE.class);
-            } catch (Exception ignored) {}
-        }
+        setBlockEntity((Class) IntegratedCPUBE.class, null, null, null);
     }
 
     @Override
     public ItemInteractionResult useItemOn(
             net.minecraft.world.item.ItemStack stack, BlockState state, Level level, BlockPos pos,
             Player player, InteractionHand hand, BlockHitResult hit) {
-        if (level.isClientSide) return ItemInteractionResult.sidedSuccess(true);
+        if (level.isClientSide) {
+            BlockEntity cbe = level.getBlockEntity(pos);
+            boolean formed = cbe instanceof IntegratedCPUBE cpu && cpu.isFormed();
+            if (formed || stack.getItem() == Items.STICK) {
+                return ItemInteractionResult.sidedSuccess(true);
+            }
+            return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
+        }
 
         BlockEntity be = level.getBlockEntity(pos);
         if (!(be instanceof IntegratedCPUBE cpuBE)) return ItemInteractionResult.FAIL;
@@ -299,22 +296,22 @@ public class IntegratedCPUBlock extends CraftingUnitBlock {
         Block infiniteCo = ModBlocks.INFINITE_CO_PROCESSING.get();
         Block workbench = Blocks.CRAFTING_TABLE;
 
-        boolean hasStorage = false;
-        boolean hasCo = false;
-
         // u1: (y=1, x=1, z=1)
         BlockPos u1 = worldPos(corePos, facing, 1, 1, 1);
         BlockState u1State = level.getBlockState(u1);
-        if (u1State.getBlock() == infiniteStorage) hasStorage = true;
-        if (u1State.getBlock() == infiniteCo) hasCo = true;
-        boolean u1Valid = hasStorage || hasCo || u1State.getBlock() == workbench;
+        boolean u1IsStorage = u1State.getBlock() == infiniteStorage;
+        boolean u1IsCo = u1State.getBlock() == infiniteCo;
+        boolean u1Valid = u1IsStorage || u1IsCo || u1State.getBlock() == workbench;
 
         // u2: (y=2, x=1, z=1)
         BlockPos u2 = worldPos(corePos, facing, 1, 2, 1);
         BlockState u2State = level.getBlockState(u2);
-        if (u2State.getBlock() == infiniteStorage) hasStorage = true;
-        if (u2State.getBlock() == infiniteCo) hasCo = true;
-        boolean u2Valid = hasStorage || hasCo || u2State.getBlock() == workbench;
+        boolean u2IsStorage = u2State.getBlock() == infiniteStorage;
+        boolean u2IsCo = u2State.getBlock() == infiniteCo;
+        boolean u2Valid = u2IsStorage || u2IsCo || u2State.getBlock() == workbench;
+
+        boolean hasStorage = u1IsStorage || u2IsStorage;
+        boolean hasCo = u1IsCo || u2IsCo;
 
         if (!u1Valid || !u2Valid || !hasStorage) {
             return new InternalComponents(false, false);

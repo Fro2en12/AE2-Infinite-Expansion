@@ -82,6 +82,18 @@ public final class MekanismChemCompat {
         return MekanismKey.of(stack);
     }
 
+    public static boolean isChemicalIngredient(Object ing) {
+        return MekanismGasCompat.isLoaded() && ing instanceof ChemicalStack;
+    }
+
+    public static AEKey keyOfChemicalObject(Object ing) {
+        return ing instanceof ChemicalStack cs ? keyOfChemical(cs) : null;
+    }
+
+    public static boolean hasChemicalHandler(BlockEntity target, Direction primary) {
+        return MekanismGasCompat.isLoaded() && findHandler(target, primary) != null;
+    }
+
     /** 喂出：把化学物的 amount 量插入机器化学槽；返回实际喂出量（0=机器满/拒收）。带失败原因诊断（节流）。 */
     public static long feed(BlockEntity target, Direction side, AEKey key, long amount) {
         if (!MekanismGasCompat.isFeedable(key) || amount <= 0) {
@@ -155,6 +167,13 @@ public final class MekanismChemCompat {
      * 线缆面板 part 的化学能力注册（仅 {@link MekanismGasCompat#isLoaded()} 时由 AE2Addon 调用）。
      * 放在本类里而不是 AE2Addon：主类不能出现可选依赖符号（2026-09-21 客户端崩溃教训）。
      */
+    public static void registerBlockCapabilities(
+            net.neoforged.neoforge.capabilities.RegisterCapabilitiesEvent event) {
+        event.registerBlockEntity(Capabilities.CHEMICAL.block(),
+                com.ae2addon.init.ModBlockEntities.INFINITE_INTERFACE.get(),
+                (be, side) -> (IChemicalHandler) ((com.ae2addon.block.InfiniteInterfaceBE) be).getChemHandler());
+    }
+
     public static void registerPartCapabilities(appeng.api.parts.RegisterPartCapabilitiesEvent event) {
         event.register(Capabilities.CHEMICAL.block(),
                 (com.ae2addon.part.InfiniteInterfacePart part, Direction side) ->

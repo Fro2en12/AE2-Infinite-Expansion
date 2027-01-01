@@ -23,22 +23,10 @@ import org.jetbrains.annotations.Nullable;
  */
 public class AssemblerCoreBlock extends CraftingUnitBlock {
 
-    private static boolean BLOCK_ENTITY_CLASS_INIT = false;
-
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public AssemblerCoreBlock() {
         super(CraftingUnitType.STORAGE_256K);
-        // AEBaseEntityBlock 的 blockEntityClass 在 BlockEntityType 构造器中未被设置，
-        // 必须反射设为 AssemblerCoreBE.class 防 NPE（同 IntegratedCPUBlock 做法）。
-        // 注：上游用 Forge 的 ObfuscationReflectionHelper，1.21.1 不用它。
-        if (!BLOCK_ENTITY_CLASS_INIT) {
-            BLOCK_ENTITY_CLASS_INIT = true;
-            try {
-                var f = AEBaseEntityBlock.class.getDeclaredField("blockEntityClass");
-                f.setAccessible(true);
-                f.set(this, AssemblerCoreBE.class);
-            } catch (Exception ignored) {
-            }
-        }
+        setBlockEntity((Class) AssemblerCoreBE.class, null, null, null);
     }
 
     /**
@@ -69,7 +57,11 @@ public class AssemblerCoreBlock extends CraftingUnitBlock {
             BlockState state, Level level, BlockPos pos, Player player,
             net.minecraft.world.InteractionHand hand, BlockHitResult hit) {
         if (level.isClientSide) {
-            return net.minecraft.world.ItemInteractionResult.sidedSuccess(true);
+            BlockEntity cbe = level.getBlockEntity(pos);
+            if (cbe instanceof AssemblerCoreBE core && core.isFormed()) {
+                return net.minecraft.world.ItemInteractionResult.sidedSuccess(true);
+            }
+            return net.minecraft.world.ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
         }
         BlockEntity be = level.getBlockEntity(pos);
         if (be instanceof AssemblerCoreBE core && core.isFormed()) {

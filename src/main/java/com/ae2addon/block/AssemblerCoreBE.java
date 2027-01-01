@@ -490,6 +490,12 @@ public class AssemblerCoreBE extends CraftingBlockEntity
         cacheDirty = true;
     }
 
+    @Override
+    public void clearContent() {
+        patterns.clear();
+        cacheDirty = true;
+    }
+
     /** 客户端同步（GUI 页刷新用）：服务端变化经 Menu.broadcastChanges 自动下发，这里留空占位。 */
     private void syncToClient() {
         // 容器变化经 Menu.broadcastChanges 自动下发，无需额外包

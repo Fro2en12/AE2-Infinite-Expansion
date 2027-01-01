@@ -2,11 +2,13 @@ package com.ae2addon.block;
 
 import appeng.api.orientation.IOrientationStrategy;
 import appeng.api.orientation.OrientationStrategies;
+import appeng.api.upgrades.Upgrades;
 import appeng.block.AEBaseEntityBlock;
 import appeng.menu.locator.MenuLocators;
 import appeng.util.InteractionUtil;
 import com.ae2addon.gui.InfiniteInterfaceMenu;
-import com.ae2addon.init.ModBlockEntities;
+import com.ae2addon.item.ConfigCardItem;
+import com.ae2addon.util.MemoryCardHelper;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
@@ -26,9 +28,6 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * ME 接口（无限级）— 机器供料站方块。
- * 方向性方块（水平 4 朝向）：FACING = 正面 = 相邻机器所在侧。
- * - 正面：喂出物品给机器 + 机器/漏斗可抽
- * - 其余面：接 AE 网络
  */
 public class InfiniteInterfaceBlock extends AEBaseEntityBlock<InfiniteInterfaceBE> {
 
@@ -51,53 +50,57 @@ public class InfiniteInterfaceBlock extends AEBaseEntityBlock<InfiniteInterfaceB
         return super.asItem();
     }
 
-    /** 带物品交互：配置卡/内存卡复制粘贴（shift+右键粘贴，右键复制）。1.21.1 签名：useItemOn。 */
+    /** 带物品交互：升级卡直插（shift 全插），配置卡/内存卡遵循 AE2 惯例（shift 复制 / 右键粘贴）。 */
     @Override
     public ItemInteractionResult useItemOn(
             ItemStack heldStack, BlockState state, Level level, BlockPos pos,
             Player player, InteractionHand hand, BlockHitResult hit) {
+        boolean isCard = heldStack.getItem() instanceof ConfigCardItem
+                || heldStack.getItem() instanceof appeng.items.tools.MemoryCardItem;
+        boolean isUpgrade = !heldStack.isEmpty() && Upgrades.isUpgradeCardItem(heldStack.getItem());
+        boolean sneaking = InteractionUtil.isInAlternateUseMode(player);
+
         if (level.isClientSide) {
+            if (sneaking && !isCard && !isUpgrade) {
+                return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
+            }
             return ItemInteractionResult.sidedSuccess(true);
         }
-        // 手持升级卡右键 = 直接插入（AE2 玩法；2026-09-03 sensei）——先于 GUI/配置卡处理
+
         var hostBe = getBlockEntity(level, pos);
-        if (hostBe != null && hostBe.insertUpgradeCard(heldStack)) {
-            return ItemInteractionResult.sidedSuccess(level.isClientSide);
+        if (hostBe != null && isUpgrade && hostBe.insertUpgradeCards(heldStack, sneaking ? 0 : 1)) {
+            return ItemInteractionResult.CONSUME;
         }
-        if (heldStack.getItem() instanceof com.ae2addon.item.ConfigCardItem
-                || heldStack.getItem() instanceof appeng.items.tools.MemoryCardItem) {
-            var be = getBlockEntity(level, pos);
-            if (be != null) {
-                boolean paste = player.isShiftKeyDown();
-                boolean handled = paste
-                        ? com.ae2addon.util.MemoryCardHelper.handlePaste(be, player, heldStack)
-                        : com.ae2addon.util.MemoryCardHelper.handleCopy(be, player, heldStack);
-                if (handled) {
-                    return ItemInteractionResult.SUCCESS;
-                }
+        if (isCard && hostBe != null) {
+            boolean handled = sneaking
+                    ? MemoryCardHelper.handleCopy(hostBe, player, heldStack)
+                    : MemoryCardHelper.handlePaste(hostBe, player, heldStack);
+            if (handled) {
+                return ItemInteractionResult.CONSUME;
             }
         }
-        // 非卡片物品：交给 useWithoutItem 打开 GUI（或允许物品自身行为）
+        if (sneaking) {
+            return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
+        }
         if (player instanceof ServerPlayer serverPlayer) {
             openInterfaceGui(serverPlayer, level, pos);
-            return ItemInteractionResult.sidedSuccess(true);
+            return ItemInteractionResult.sidedSuccess(false);
         }
         return ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
     }
 
-    /** 空手/非特殊物品交互：打开接口 GUI。 */
     @Override
     public InteractionResult useWithoutItem(
             BlockState state, Level level, BlockPos pos, Player player, BlockHitResult hit) {
-        if (level.isClientSide) {
-            return InteractionResult.sidedSuccess(true);
-        }
         if (InteractionUtil.isInAlternateUseMode(player)) {
             return InteractionResult.PASS;
         }
+        if (level.isClientSide) {
+            return InteractionResult.sidedSuccess(true);
+        }
         if (player instanceof ServerPlayer serverPlayer) {
             openInterfaceGui(serverPlayer, level, pos);
-            return InteractionResult.sidedSuccess(true);
+            return InteractionResult.sidedSuccess(false);
         }
         return InteractionResult.PASS;
     }

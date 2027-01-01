@@ -24,6 +24,10 @@ public final class IntegratedCPURegistry {
         ACTIVE.remove(blockEntity);
     }
 
+    public static void clear() {
+        ACTIVE.clear();
+    }
+
     public static Set<IntegratedCPUBE> all() {
         return ACTIVE;
     }

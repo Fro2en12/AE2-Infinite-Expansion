@@ -26,6 +26,10 @@ public final class ChatLog {
 
     private ChatLog() {}
 
+    public static void clear() {
+        lastBroadcast.clear();
+    }
+
     /** 成功（绿色 ✔）——String 版（不本地化） */
     public static void ok(Level level, BlockPos pos, String msg) {
         log(level, pos, Component.literal(ChatFormatting.GREEN + "✔ " + msg));
