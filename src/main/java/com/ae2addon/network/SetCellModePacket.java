@@ -36,6 +36,9 @@ public record SetCellModePacket(int mode) implements CustomPacketPayload {
     public static void handle(final SetCellModePacket packet, final IPayloadContext context) {
         context.enqueueWork(() -> {
             if (!(context.player() instanceof ServerPlayer player)) return;
+            boolean validMenu = (player.containerMenu instanceof com.ae2addon.gui.ModeSelectMenu m1 && m1.stillValid(player))
+                    || (player.containerMenu instanceof com.ae2addon.gui.Mode2ConfigMenu m2 && m2.stillValid(player));
+            if (!validMenu) return;
 
             ItemStack stack = player.getMainHandItem();
             if (!(stack.getItem() instanceof UniversalStorageCell)) {

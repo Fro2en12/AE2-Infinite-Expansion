@@ -8,28 +8,29 @@ import com.ae2addon.gui.Mode2ConfigScreen;
 import com.ae2addon.gui.ModeSelectScreen;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
+import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
+import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 
 /**
- * 客户端设置：注册GUI界面
+ * 客户端设置：注册 GUI 界面、配置界面扩展点与 part 模型（单次注册，避免重复）。
  */
 @EventBusSubscriber(modid = AE2Addon.MODID, value = Dist.CLIENT)
 public class ClientSetup {
 
-    /** 线缆面板 part 模型注册（必须早于 AE2 的 PartModels.freeze()；2026-09-02 上游同步）。 */
-    @SubscribeEvent
-    public static void onClientSetup(net.neoforged.fml.event.lifecycle.FMLClientSetupEvent event) {
-        event.enqueueWork(() -> {
-            try {
-                var models = appeng.items.parts.PartModelsHelper
-                        .createModels(com.ae2addon.part.InfiniteInterfacePart.class);
-                appeng.api.parts.PartModels.registerModels(models);
-            } catch (Throwable e) {
-                // NoClassDefFoundError 等 Error 也要吞掉：缺可选依赖时不能让客户端启不来
-                AE2Addon.LOGGER.warn("[ae2addon] part 模型注册失败: ", e);
-            }
-        });
+    public static void init(ModContainer container) {
+        container.registerExtensionPoint(
+                IConfigScreenFactory.class,
+                (mc, parent) -> new com.ae2addon.client.gui.AE2AddonConfigScreen(parent));
+        try {
+            var models = appeng.items.parts.PartModelsHelper
+                    .createModels(com.ae2addon.part.InfiniteInterfacePart.class);
+            appeng.api.parts.PartModels.registerModels(models);
+            AE2Addon.LOGGER.info("[ae2addon] part 模型已注册: {}", models.size());
+        } catch (Throwable t) {
+            AE2Addon.LOGGER.warn("[ae2addon] part 模型注册失败(构造期): ", t);
+        }
     }
 
     @SubscribeEvent

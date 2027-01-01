@@ -38,6 +38,7 @@ public class AE2InfoCommand {
         dispatcher.register(Commands.literal("ae2info")
                 .executes(AE2InfoCommand::execute)
                 .then(Commands.literal("debug")
+                        .requires(src -> src.hasPermission(2))
                         .then(Commands.literal("on")
                                 .executes(ctx -> setDebugLogs(ctx, true)))
                         .then(Commands.literal("off")
@@ -49,26 +50,16 @@ public class AE2InfoCommand {
     /** 热路径调试日志开关（/ae2info debug on|off），排查发送量/记账问题时用。 */
     private static int setDebugLogs(CommandContext<CommandSourceStack> ctx, boolean enabled) {
         CraftingCompat.debugLogs = enabled;
-        CommandSourceStack source = ctx.getSource();
-        try {
-            ServerPlayer player = source.getPlayerOrException();
-            player.sendSystemMessage(Component.literal(
-                    (enabled ? "[ae2addon] 调试日志已开启（热路径 INFO 会刷屏，用完记得关）"
-                            : "[ae2addon] 调试日志已关闭")));
-        } catch (Exception ignored) {
-            // 控制台执行：无声即可
-        }
+        String msg = enabled
+                ? "[ae2addon] 调试日志已开启（热路径 INFO 会刷屏，用完记得关）"
+                : "[ae2addon] 调试日志已关闭";
+        ctx.getSource().sendSuccess(() -> Component.literal(msg), true);
         return 1;
     }
 
     private static int reportDebugLogs(CommandContext<CommandSourceStack> ctx) {
-        CommandSourceStack source = ctx.getSource();
-        try {
-            ServerPlayer player = source.getPlayerOrException();
-            player.sendSystemMessage(Component.literal(
-                    "[ae2addon] 调试日志当前：" + (CraftingCompat.debugLogs ? "开" : "关")));
-        } catch (Exception ignored) {
-        }
+        String msg = "[ae2addon] 调试日志当前：" + (CraftingCompat.debugLogs ? "开" : "关");
+        ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
         return 1;
     }
 

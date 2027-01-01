@@ -92,7 +92,11 @@ public class InfiniteInterfaceScreen extends AbstractContainerScreen<InfiniteInt
     /** 状态行 JSON → Component（失败回退纯文本）。1.21.1：fromJson 需要 registries。 */
     private static Component deserialize(String json) {
         try {
-            return Component.Serializer.fromJson(json, Minecraft.getInstance().level.registryAccess());
+            var level = Minecraft.getInstance().level;
+            if (level == null) {
+                return Component.literal(json);
+            }
+            return Component.Serializer.fromJson(json, level.registryAccess());
         } catch (Exception e) {
             return Component.literal(json);
         }
@@ -106,7 +110,7 @@ public class InfiniteInterfaceScreen extends AbstractContainerScreen<InfiniteInt
             if (part.startsWith("目标=")) {
                 if (boxes[0] != null) boxes[0].setValue(part.substring(3));
             } else if (part.startsWith("Target=")) {
-                if (boxes[0] != null) boxes[0].setValue(part.substring(6));
+                if (boxes[0] != null) boxes[0].setValue(part.substring(7));
             } else if (part.startsWith("间隔=")) {
                 if (boxes[1] != null) boxes[1].setValue(part.substring(3));
             } else if (part.startsWith("Interval=")) {
@@ -554,17 +558,8 @@ public class InfiniteInterfaceScreen extends AbstractContainerScreen<InfiniteInt
         renderMarkerIcons(g);
     }
 
-    /** 悬浮槽物品名诊断行渲染计数（tooltip 排查用）。 */
-    private static int tooltipProbeCount = 0;
-
-    /** 【临时探针】确认 renderTooltip 是否被调用（排查 tooltip 不显示）。 */
     @Override
     protected void renderTooltip(GuiGraphics g, int mouseX, int mouseY) {
-        if (hoveredSlot != null && hoveredSlot.hasItem() && (++tooltipProbeCount & 63) == 1) {
-            com.ae2addon.AE2Addon.LOGGER.info(
-                    "[ae2addon][tooltip] renderTooltip 被调用: {} (hoveredSlot 有物品)",
-                    hoveredSlot.getItem().getHoverName().getString());
-        }
         super.renderTooltip(g, mouseX, mouseY);
     }
 
@@ -659,19 +654,30 @@ public class InfiniteInterfaceScreen extends AbstractContainerScreen<InfiniteInt
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
-        // 输入框聚焦时回车 = 保存
-        for (int i = 0; i < boxes.length; i++) {
-            if (boxes[i] != null && boxes[i].isFocused()
-                    && (keyCode == 257 || keyCode == 335)) {
-                saveSetting(i);
+        if (targetBox != null && targetBox.isVisible() && targetBox.isFocused()) {
+            if (keyCode == 257 || keyCode == 335) {
+                saveTargetBox();
                 return true;
             }
-        }
-        // 标记目标输入框回车 = 确认
-        if (targetBox != null && targetBox.isVisible() && targetBox.isFocused()
-                && (keyCode == 257 || keyCode == 335)) {
-            saveTargetBox();
+            if (keyCode == 256) {
+                targetBox.setVisible(false);
+                targetBox.setFocused(false);
+                return true;
+            }
+            targetBox.keyPressed(keyCode, scanCode, modifiers);
             return true;
+        }
+        for (int i = 0; i < boxes.length; i++) {
+            if (boxes[i] != null && boxes[i].isFocused()) {
+                if (keyCode == 257 || keyCode == 335) {
+                    saveSetting(i);
+                    return true;
+                }
+                if (keyCode != 256) {
+                    boxes[i].keyPressed(keyCode, scanCode, modifiers);
+                    return true;
+                }
+            }
         }
         return super.keyPressed(keyCode, scanCode, modifiers);
     }

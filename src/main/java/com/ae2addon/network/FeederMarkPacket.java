@@ -45,11 +45,16 @@ public record FeederMarkPacket(int markerIndex, AEKey key) implements CustomPack
             if (!(context.player() instanceof ServerPlayer player)) {
                 return;
             }
-            if (!(player.containerMenu instanceof com.ae2addon.gui.InfiniteInterfaceMenu menu)) {
+            if (!(player.containerMenu instanceof com.ae2addon.gui.InfiniteInterfaceMenu menu)
+                    || !menu.stillValid(player)) {
                 return;
             }
             var feeder = menu.getFeeder();
             if (feeder == null) {
+                return;
+            }
+            int maxSlots = 9 + feeder.capacityCards() * 9;
+            if (msg.markerIndex < 0 || msg.markerIndex >= maxSlots) {
                 return;
             }
             if (msg.key == null) {

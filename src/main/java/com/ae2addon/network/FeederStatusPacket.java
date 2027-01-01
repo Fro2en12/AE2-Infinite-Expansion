@@ -10,9 +10,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * ME 接口（无限级）蓄水池状态同步包（服务端 → 客户端，变化检测节流）。
+ * ME 接口（无限级）蓄水池状态同步包（服务端 → 客户端）。
  */
 public record FeederStatusPacket(List<String> lines) implements CustomPacketPayload {
+
+    private static final int MAX_LINES = 256;
+    private static final int MAX_STR_LEN = 4096;
 
     public static final Type<FeederStatusPacket> TYPE = new Type<>(
             ResourceLocation.fromNamespaceAndPath("ae2addon", "feeder_status"));
@@ -21,14 +24,17 @@ public record FeederStatusPacket(List<String> lines) implements CustomPacketPayl
         @Override
         public FeederStatusPacket decode(FriendlyByteBuf buf) {
             int count = buf.readVarInt();
+            if (count < 0 || count > MAX_LINES) {
+                throw new IllegalArgumentException("Invalid feeder status line count: " + count);
+            }
             List<String> lines = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) lines.add(buf.readUtf());
+            for (int i = 0; i < count; i++) lines.add(buf.readUtf(MAX_STR_LEN));
             return new FeederStatusPacket(lines);
         }
         @Override
         public void encode(FriendlyByteBuf buf, FeederStatusPacket msg) {
             buf.writeVarInt(msg.lines.size());
-            for (String line : msg.lines) buf.writeUtf(line);
+            for (String line : msg.lines) buf.writeUtf(line, MAX_STR_LEN);
         }
     };
 
@@ -38,6 +44,8 @@ public record FeederStatusPacket(List<String> lines) implements CustomPacketPayl
     }
 
     public static void handle(FeederStatusPacket msg, IPayloadContext context) {
-        context.enqueueWork(() -> com.ae2addon.gui.InfiniteInterfaceScreen.handleStatus(msg.lines));
+        if (net.neoforged.fml.loading.FMLEnvironment.dist.isClient()) {
+            com.ae2addon.client.ClientPayloadHandlers.handleFeederStatus(msg, context);
+        }
     }
 }

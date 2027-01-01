@@ -142,15 +142,19 @@ public class InfiniteInterfaceMenu extends AbstractContainerMenu {
         }
 
         @Override
+        public int getMaxStackSize() {
+            return 1;
+        }
+
+        @Override
         public boolean mayPlace(ItemStack stack) {
             if (stack.isEmpty()) {
                 return true;
             }
             net.minecraft.world.item.Item item = stack.getItem();
-            int max = appeng.api.upgrades.Upgrades.getMaxInstallable(
-                    item, com.ae2addon.init.ModBlocks.INFINITE_INTERFACE.get().asItem());
+            int max = feeder.getUpgrades().getMaxInstalled(item);
             if (max <= 0) {
-                return false; // 本机不支持的卡
+                return false;
             }
             return countUpgrade(item) < max;
         }
@@ -233,11 +237,13 @@ public class InfiniteInterfaceMenu extends AbstractContainerMenu {
 
     @Override
     public boolean stillValid(Player player) {
-        if (feeder.isRemoved()) {
+        if (feeder.isRemoved() || feeder.getLevel() != player.level()) {
+            return false;
+        }
+        if (feeder.getBlockPos().distToCenterSqr(player.position()) > 64.0) {
             return false;
         }
         if (toolHost != null && toolSlot >= 0) {
-            // 网络工具被移动/移除 → 关闭菜单（AE2 同款行为）
             if (player.getInventory().getItem(toolSlot) != toolHost.getItemStack()) {
                 return false;
             }
@@ -245,43 +251,43 @@ public class InfiniteInterfaceMenu extends AbstractContainerMenu {
         return true;
     }
 
-    /**
-     * 右键标记槽（slotId 9-17）= 用手中容器直接标记流体/气体（2026-08-28）：
-     * 不放入槽、不消耗；空手右键 = 清空标记。其余点击走原版逻辑。
-     */
     @Override
     public void clicked(int slotId, int button,
             net.minecraft.world.inventory.ClickType clickType, Player player) {
-        if (clickType == net.minecraft.world.inventory.ClickType.PICKUP
-                && button == 1 && slotId >= markerSlotStart() && slotId < markerSlotEnd()) {
-            if (feeder.handleMarkerClick(slotId - markerSlotStart(), getCarried(), true)) {
-                return; // 右键：容器内容物优先；已作为标记处理，跳过原版拆分/放置
+        // 标记槽（45..89）全拦截：禁止任何路径将虚拟 WrappedGenericStack 取出/丢弃/交换
+        if (slotId >= markerSlotStart() && slotId < markerSlotEnd()) {
+            int markerIdx = slotId - markerSlotStart();
+            if (markerIdx >= 9 + feeder.capacityCards() * 9) {
+                return;
             }
-        }
-        // 中键点击标记槽 = 循环切换该标记的独立缓存目标
-        if (slotId >= markerSlotStart() && slotId < markerSlotEnd()
-                && clickType == net.minecraft.world.inventory.ClickType.PICKUP
-                && button == 2) {
-            feeder.cycleMarkerTarget(slotId - markerSlotStart());
+            if (clickType == net.minecraft.world.inventory.ClickType.CLONE
+                    || (clickType == net.minecraft.world.inventory.ClickType.PICKUP && button == 2)) {
+                feeder.cycleMarkerTarget(markerIdx);
+                return;
+            }
+            if (clickType == net.minecraft.world.inventory.ClickType.PICKUP
+                    && (button == 0 || button == 1)) {
+                feeder.handleMarkerClick(markerIdx, getCarried(), button == 1);
+            }
             return;
         }
-        // 升级槽数量上限兜底（服务端）：vanilla 容器插入不过滤 mayPlace
-        if (slotId >= 90 && slotId < 99 && !getCarried().isEmpty()
-                && (clickType == net.minecraft.world.inventory.ClickType.PICKUP
-                    || clickType == net.minecraft.world.inventory.ClickType.QUICK_MOVE)) {
+        // 升级槽数量上限与 SWAP 兜底
+        if (slotId >= 90 && slotId < 99) {
             Slot slot = getSlot(slotId);
-            if (slot instanceof UpgradeSlot us && !us.mayPlace(getCarried())) {
-                return; // 超限，拒绝插入
-            }
-        }
-        // 标记槽普通放入 → 转虚拟标记（标记区不占真实存储）
-        if (slotId >= markerSlotStart() && slotId < markerSlotEnd()
-                && !getCarried().isEmpty()
-                && clickType == net.minecraft.world.inventory.ClickType.PICKUP) {
-            // 左键放入 = 标记容器/物品本体（与右键区分：右键容器内容物优先，2026-09-02）
-            if (button == 0 && feeder.handleMarkerClick(
-                    slotId - markerSlotStart(), getCarried(), false)) {
-                return;
+            if (slot instanceof UpgradeSlot us) {
+                if (clickType == net.minecraft.world.inventory.ClickType.SWAP) {
+                    ItemStack hotbar = (button >= 0 && button < 9)
+                            ? player.getInventory().getItem(button)
+                            : ItemStack.EMPTY;
+                    if (!hotbar.isEmpty() && !us.mayPlace(hotbar)) {
+                        return;
+                    }
+                } else if (!getCarried().isEmpty()
+                        && (clickType == net.minecraft.world.inventory.ClickType.PICKUP
+                            || clickType == net.minecraft.world.inventory.ClickType.QUICK_MOVE)
+                        && !us.mayPlace(getCarried())) {
+                    return;
+                }
             }
         }
         super.clicked(slotId, button, clickType, player);

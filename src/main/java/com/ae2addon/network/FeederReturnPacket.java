@@ -1,16 +1,16 @@
 package com.ae2addon.network;
 
+import com.ae2addon.gui.InfiniteInterfaceMenu;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 
 /**
- * 「退回网络」按钮包（客户端 → 服务端；上游 v1.3.0+ 同步 2026-09-06）：
- * 把供料站蓄水池里全部材料（未喂出的推送料 + 待入网缓存产物）插回网络存储。
- * 适用样板发错/任务放弃后材料收不回的场合；插不进的（网络满/拒收）留在蓄水池。
+ * 「退回网络」按钮包（客户端 → 服务端）。校验玩家已打开对应供料站菜单且仍在距离内。
  */
 public record FeederReturnPacket(BlockPos pos) implements CustomPacketPayload {
 
@@ -36,12 +36,11 @@ public record FeederReturnPacket(BlockPos pos) implements CustomPacketPayload {
 
     public static void handle(FeederReturnPacket msg, IPayloadContext context) {
         context.enqueueWork(() -> {
-            var level = context.player().level();
-            if (!level.hasChunkAt(msg.pos)) return;
-            var fh = FeederHostResolver.resolve(level, msg.pos);
-            if (fh != null) {
-                fh.returnAllToNetwork();
-            }
+            if (!(context.player() instanceof ServerPlayer player)) return;
+            if (!(player.containerMenu instanceof InfiniteInterfaceMenu menu) || !menu.stillValid(player)) return;
+            var fh = menu.getFeeder();
+            if (fh == null || !fh.getBlockPos().equals(msg.pos)) return;
+            fh.returnAllToNetwork();
         });
     }
 }

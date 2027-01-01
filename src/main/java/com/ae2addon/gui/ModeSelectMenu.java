@@ -49,6 +49,12 @@ public class ModeSelectMenu extends AbstractContainerMenu {
 
     @Override
     public boolean stillValid(Player player) {
-        return !cellStack.isEmpty();
+        if (cellStack.isEmpty()) {
+            return false;
+        }
+        if (player.level().isClientSide) {
+            return true;
+        }
+        return player.getMainHandItem() == cellStack || player.getOffhandItem() == cellStack;
     }
 }

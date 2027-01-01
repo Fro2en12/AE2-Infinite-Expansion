@@ -393,16 +393,20 @@ public class Mode2ConfigPacket implements CustomPacketPayload {
             int chunkIndex = buf.readVarInt();
             int totalChunks = buf.readVarInt();
             int count = buf.readVarInt();
+            if (count < 0 || count > 1024) {
+                throw new IllegalArgumentException("Invalid panel chunk count: " + count);
+            }
             List<UnlimitedCellInventory.PanelItem> items = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {
                 CompoundTag tag = buf.readNbt();
-                if (tag == null) continue;
-                AEKey key = AEKey.fromTagGeneric(buf.registryAccess(), tag);
-                if (key == null) continue;
                 long amount = buf.readVarLong();
                 boolean isInfinite = buf.readBoolean();
                 long bytes = buf.readVarLong();
-                items.add(new UnlimitedCellInventory.PanelItem(key, amount, isInfinite, bytes));
+                if (tag == null) continue;
+                AEKey key = AEKey.fromTagGeneric(buf.registryAccess(), tag);
+                if (key != null) {
+                    items.add(new UnlimitedCellInventory.PanelItem(key, amount, isInfinite, bytes));
+                }
             }
             return new Mode2ConfigPacket(items, chunkIndex, totalChunks);
         }
@@ -418,7 +422,7 @@ public class Mode2ConfigPacket implements CustomPacketPayload {
 
         if (type == 7 || type == 8) {
             boolean isTag = buf.readBoolean();
-            String rule = buf.readUtf();
+            String rule = buf.readUtf(256);
             return new Mode2ConfigPacket(type, rule, isTag);
         }
 
@@ -426,9 +430,12 @@ public class Mode2ConfigPacket implements CustomPacketPayload {
             boolean isTag = buf.readBoolean();
             boolean ruleInstant = buf.readBoolean();
             int count = buf.readVarInt();
+            if (count < 0 || count > 1024) {
+                throw new IllegalArgumentException("Invalid rule list count: " + count);
+            }
             List<String> rules = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {
-                rules.add(buf.readUtf());
+                rules.add(buf.readUtf(256));
             }
             return new Mode2ConfigPacket(rules, isTag, ruleInstant);
         }
@@ -446,6 +453,9 @@ public class Mode2ConfigPacket implements CustomPacketPayload {
             int chunkIndex = buf.readVarInt();
             int totalChunks = buf.readVarInt();
             int count = buf.readVarInt();
+            if (count < 0 || count > 1024) {
+                throw new IllegalArgumentException("Invalid blacklist chunk count: " + count);
+            }
             List<AEKey> keys = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {
                 CompoundTag tag = buf.readNbt();
@@ -456,7 +466,7 @@ public class Mode2ConfigPacket implements CustomPacketPayload {
             return new Mode2ConfigPacket(keys, chunkIndex, totalChunks, false);
         }
 
-        return new Mode2ConfigPacket(type, buf.readLong(), buf.readUtf());
+        return new Mode2ConfigPacket(type, buf.readLong(), buf.readUtf(256));
     }
 
     @Override
@@ -465,30 +475,35 @@ public class Mode2ConfigPacket implements CustomPacketPayload {
     }
 
     public static void handle(final Mode2ConfigPacket p, final IPayloadContext ctx) {
-        // 服务端 → 客户端：仅 type 4/9/12（面板/规则/黑名单数据响应）
+        // 服务端 → 客户端：仅 type 4/9/12（经客户端专属处理器隔离 Screen 引用）
         if (ctx.flow().isClientbound()) {
+            if (!net.neoforged.fml.loading.FMLEnvironment.dist.isClient()) {
+                return;
+            }
             if (p.type == 4) {
-                ctx.enqueueWork(() -> com.ae2addon.gui.Mode2ConfigScreen.handlePanelDataChunk(
-                        p.panelItems, p.chunkIndex, p.totalChunks));
+                com.ae2addon.client.ClientPayloadHandlers.handleMode2PanelChunk(
+                        p.panelItems, p.chunkIndex, p.totalChunks, ctx);
             } else if (p.type == 9) {
-                ctx.enqueueWork(() -> com.ae2addon.gui.Mode2ConfigScreen.handleRuleData(
-                        p.isTag, p.ruleList, p.ruleInstant));
+                com.ae2addon.client.ClientPayloadHandlers.handleMode2RuleData(
+                        p.isTag, p.ruleList, p.ruleInstant, ctx);
             } else if (p.type == 12) {
-                ctx.enqueueWork(() -> com.ae2addon.gui.Mode2ConfigScreen.handleBlacklistChunk(
-                        p.blacklistKeys, p.chunkIndex, p.totalChunks));
+                com.ae2addon.client.ClientPayloadHandlers.handleMode2BlacklistChunk(
+                        p.blacklistKeys, p.chunkIndex, p.totalChunks, ctx);
             }
             return;
         }
 
-        // 客户端 → 服务端
+        // 客户端 → 服务端：强制校验玩家已打开 Mode2ConfigMenu 且持有同一枚 Mode 2 元件
         ctx.enqueueWork(() -> {
             if (!(ctx.player() instanceof ServerPlayer player)) return;
-
-            ItemStack stack = player.getMainHandItem();
-            if (!(stack.getItem() instanceof UniversalStorageCell)) {
-                stack = player.getOffhandItem();
-                if (!(stack.getItem() instanceof UniversalStorageCell)) return;
+            if (!(player.containerMenu instanceof com.ae2addon.gui.Mode2ConfigMenu menu)
+                    || !menu.stillValid(player)) {
+                return;
             }
+            ItemStack stack = menu.getCellStack();
+            if (!(stack.getItem() instanceof UniversalStorageCell)) return;
+            if (player.getMainHandItem() != stack && player.getOffhandItem() != stack) return;
+            if (com.ae2addon.AE2Addon.cellTag(stack).getInt("umode") != 2) return;
 
             // 通过 UnlimitedCellInventory 操作数据（不再直接读写 NBT）
             UnlimitedCellInventory inv = new UnlimitedCellInventory(stack, null);

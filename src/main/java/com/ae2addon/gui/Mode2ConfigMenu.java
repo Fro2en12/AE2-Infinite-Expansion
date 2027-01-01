@@ -158,10 +158,20 @@ public class Mode2ConfigMenu extends AbstractContainerMenu {
         ItemStack clicked = slot.getItem();
 
         // 发送完整 ItemStack（含 NBT，以便服务端检测流体等内部存储）
-        PacketDistributor.sendToServer(new Mode2ConfigPacket(clicked.copy()));
+        if (player.level().isClientSide) {
+            PacketDistributor.sendToServer(new Mode2ConfigPacket(clicked.copy()));
+        }
         return ItemStack.EMPTY;
     }
 
     @Override
-    public boolean stillValid(Player p) { return !cellStack.isEmpty(); }
+    public boolean stillValid(Player p) {
+        if (cellStack.isEmpty()) {
+            return false;
+        }
+        if (p.level().isClientSide) {
+            return true;
+        }
+        return p.getMainHandItem() == cellStack || p.getOffhandItem() == cellStack;
+    }
 }

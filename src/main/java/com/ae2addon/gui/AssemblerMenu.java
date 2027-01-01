@@ -194,29 +194,39 @@ public class AssemblerMenu extends AbstractContainerMenu {
      * ① 首帧只加载不写回（空窗口清库）② 仅同页才写回（翻页后窗口是旧页残留，
      * 写回会把旧页样板复制进新页 = 每页同步）③ 先写回后重载。
      */
+    private void flushWindowToCore() {
+        if (clientSide || !windowInitialized || windowPage < 0) {
+            return;
+        }
+        int base = windowPage * AssemblerCoreBE.PAGE_SIZE;
+        boolean dirty = false;
+        for (int i = 0; i < AssemblerCoreBE.PAGE_SIZE; i++) {
+            if (!ItemStack.matches(core.getSlot(base + i), pageContainer.getItem(i))) {
+                dirty = true;
+                core.setSlot(base + i, pageContainer.getItem(i));
+            }
+        }
+        if (dirty) {
+            core.onPatternsChanged();
+        }
+    }
+
+    public void setPageServer(int nextPage) {
+        if (clientSide) {
+            return;
+        }
+        flushWindowToCore();
+        core.setPage(nextPage);
+        broadcastChanges();
+    }
+
     @Override
     public void broadcastChanges() {
         if (!clientSide) {
             int page = core.getPage();
             int base = page * AssemblerCoreBE.PAGE_SIZE;
             if (windowInitialized && page == windowPage) {
-                boolean dirty = false;
-                for (int i = 0; i < AssemblerCoreBE.PAGE_SIZE; i++) {
-                    if (!ItemStack.matches(core.getSlot(base + i), pageContainer.getItem(i))) {
-                        dirty = true;
-                        core.setSlot(base + i, pageContainer.getItem(i));
-                    }
-                }
-                if (dirty) {
-                    core.onPatternsChanged();
-                    if (com.ae2addon.crafting.CraftingCompat.debugLogs) {
-                        com.ae2addon.AE2Addon.LOGGER.info(
-                                "[assembler][menu] broadcastChanges 写回: page={} 槽0={} core槽0={}",
-                                page,
-                                pageContainer.getItem(0).getHoverName().getString(),
-                                core.getSlot(base).getHoverName().getString());
-                    }
-                }
+                flushWindowToCore();
             }
             windowInitialized = true;
             windowPage = page;
@@ -238,6 +248,9 @@ public class AssemblerMenu extends AbstractContainerMenu {
                             ? slots.get(slotId).getItem().getHoverName().getString() : "-");
         }
         super.clicked(slotId, dragType, clickType, player);
+        if (!clientSide) {
+            flushWindowToCore();
+        }
     }
 
     /**
@@ -284,6 +297,9 @@ public class AssemblerMenu extends AbstractContainerMenu {
                 slot.set(ItemStack.EMPTY);
             } else {
                 slot.setChanged();
+            }
+            if (!clientSide) {
+                flushWindowToCore();
             }
         }
         return copy;

@@ -1,29 +1,32 @@
 package com.ae2addon.network;
 
-import org.jetbrains.annotations.Nullable;
-
+import appeng.api.parts.IPartHost;
+import appeng.api.parts.SelectedPart;
+import com.ae2addon.block.FeederHost;
+import com.ae2addon.block.InfiniteInterfaceBE;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
-
-import appeng.api.parts.IPartHost;
-
-import com.ae2addon.block.FeederHost;
-import com.ae2addon.block.InfiniteInterfaceBE;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 /**
- * 供料站宿主定位（2026-09-02 part 版，随上游 v1.3.0 同步）：GUI 网络包只有 pos——
- * 方块版直接拿 BE；part 版挂在 CableBus 上，需从 IPartHost 里找。
+ * 供料站宿主定位：支持按 hitLocation 精确命中 CableBus 上的特定部件，
+ * 避免一根线缆贴多个面板时总是命中首个部件或劫持其他 mod 部件的右键操作。
  */
 public final class FeederHostResolver {
 
     private FeederHostResolver() {
     }
 
-    /** 优先方块 BE，其次 pos 处线缆上的第一个供料站 part。 */
     @Nullable
     public static FeederHost resolve(Level level, BlockPos pos) {
+        return resolve(level, pos, null);
+    }
+
+    @Nullable
+    public static FeederHost resolve(Level level, BlockPos pos, @Nullable Vec3 hitLocation) {
         if (level == null) {
             return null;
         }
@@ -32,6 +35,13 @@ public final class FeederHostResolver {
             return fh;
         }
         if (be instanceof IPartHost host) {
+            if (hitLocation != null) {
+                SelectedPart selected = host.selectPartWorld(hitLocation);
+                if (selected != null && selected.part instanceof FeederHost fh) {
+                    return fh;
+                }
+                return null;
+            }
             for (Direction d : Direction.values()) {
                 var part = host.getPart(d);
                 if (part instanceof FeederHost fh) {
@@ -42,7 +52,6 @@ public final class FeederHostResolver {
         return null;
     }
 
-    /** 兼容旧引用：明确要方块版 BE。 */
     @Nullable
     public static InfiniteInterfaceBE resolveBE(Level level, BlockPos pos) {
         if (level == null) {
