@@ -83,10 +83,17 @@ public class MatterBallItem extends Item {
         while (remaining > 0) {
             int count = (int) Math.min(remaining, maxStackSize);
             ItemStack out = key.toStack(count);
-            if (!player.addItem(out)) {
+            // addItem 可能已插入部分物品却返回 false，按剩余堆叠结算。
+            // 创造模式背包已满时，原版会把未放入的堆叠直接清空，不能据此扣减球内余量。
+            var inventory = player.getInventory();
+            if (player.hasInfiniteMaterials() && inventory.getFreeSlot() < 0
+                    && inventory.getSlotWithRemainingSpace(out) < 0) break;
+            player.addItem(out);
+            int inserted = count - out.getCount();
+            remaining -= inserted;
+            if (inserted < count) {
                 break;
             }
-            remaining -= count;
         }
 
         if (remaining <= 0) {
@@ -94,17 +101,19 @@ public class MatterBallItem extends Item {
             player.sendSystemMessage(Component.translatable(
                     "gui.ae2addon.matter_ball.unpacked", amount, key.getDisplayName()));
         } else {
-            final long updatedRemaining = remaining;
-            if (ball.getCount() > 1) {
-                ItemStack single = ball.split(1);
-                CustomData.update(DataComponents.CUSTOM_DATA, single,
-                        tag -> tag.putLong(NBT_AMOUNT, updatedRemaining));
-                if (!player.addItem(single)) {
-                    player.drop(single, false);
+            if (remaining < amount) {
+                final long updatedRemaining = remaining;
+                if (ball.getCount() > 1) {
+                    ItemStack single = ball.split(1);
+                    CustomData.update(DataComponents.CUSTOM_DATA, single,
+                            tag -> tag.putLong(NBT_AMOUNT, updatedRemaining));
+                    if (!player.addItem(single)) {
+                        player.drop(single, false);
+                    }
+                } else {
+                    CustomData.update(DataComponents.CUSTOM_DATA, ball,
+                            tag -> tag.putLong(NBT_AMOUNT, updatedRemaining));
                 }
-            } else {
-                CustomData.update(DataComponents.CUSTOM_DATA, ball,
-                        tag -> tag.putLong(NBT_AMOUNT, updatedRemaining));
             }
             player.sendSystemMessage(Component.translatable(
                     "gui.ae2addon.matter_ball.partial", amount - remaining, key.getDisplayName(), remaining));
