@@ -5,7 +5,7 @@
 
 ## 项目定位
 
-Minecraft 1.21.1 / NeoForge 21.1.247 / Java 21 的 Applied Energistics 2 附属模组。modId `ae2addon`，版本 1.2.3。
+Minecraft 1.21.1 / NeoForge 21.1.247 / Java 21 的 Applied Energistics 2 附属模组。modId `ae2addon`，版本 1.4.0。
 为 AE2 引入无限存储与合成扩展，fork 自 `shengya434/AE2-Infinite-Expansion`（1.20.1 / Forge），本分支为 1.21.1 迁移 + 上游功能同步。
 
 规模：90 个 Java 文件 / 21619 行；5 个方块、10 个物品、5 套菜单、11 个网络包、25 项配置。
@@ -14,7 +14,7 @@ Minecraft 1.21.1 / NeoForge 21.1.247 / Java 21 的 Applied Energistics 2 附属�
 
 ## 文档索引
 
-技术文档**不在本仓库内**（避免污染 git），位于工作区 `E:\改着玩\docs\`：
+技术文档**不在本仓库内**（避免污染 git），位于工作区 `E:\playground\docs\`：
 
 | 想知道 | 看 |
 |---|---|
@@ -24,7 +24,7 @@ Minecraft 1.21.1 / NeoForge 21.1.247 / Java 21 的 Applied Energistics 2 附属�
 | 构建、验证、发布、常见改动配方 | `docs/AE2-Addon-开发与运维手册.md` |
 | 文档规划与公共口径基准 | `docs/AE2-Addon-文档地图.md` |
 | 写文档的规范 | `docs/技术文档写作手册.md` |
-| 平台差异与坑的来龙去脉 | `E:\改着玩\cairn\ae2-fork-1.21.1-上游演进合并.md` |
+| 平台差异与坑的来龙去脉 | `E:\playground\cairn\ae2-fork-1.21.1-上游演进合并.md` |
 
 ## 硬约束（违反会出问题）
 
@@ -39,7 +39,7 @@ Minecraft 1.21.1 / NeoForge 21.1.247 / Java 21 的 Applied Energistics 2 附属�
 ## 构建与验证
 
 ```powershell
-cd E:\改着玩\AE2-Infinite-Expansion
+cd E:\playground\AE2-Infinite-Expansion
 .\gradlew compileJava     # 快速语法与类型检查
 .\gradlew build           # 完整构建，产物在 build/libs/
 .\gradlew runServer       # 服务端冒烟，判据见下
@@ -47,7 +47,7 @@ cd E:\改着玩\AE2-Infinite-Expansion
 
 仓库**没有自动化测试套件**，行为验证以服务端冒烟为主；涉及混入与合成结算的改动需在真实存档中复验。
 
-冒烟通过判据（日志依次出现）：`AE2 Addon — Infinite Expansion 1.2.3 (ae2addon)` → `✅ AE2 Addon loaded!` → `⚡ Unlimited Cell Handler registered` → `Done (Xs)! For help, type "help"`（主判据）。本机历史通过记录：Done 6.379s / 6.664s / 11.128s。
+冒烟通过判据（日志依次出现）：`AE2 Addon — Infinite Expansion 1.4.0 (ae2addon)` → `✅ AE2 Addon loaded!` → `⚡ Unlimited Cell Handler registered` → `Done (Xs)! For help, type "help"`（主判据）。本机历史通过记录：Done 6.379s / 6.664s / 11.128s。
 
 ⚠️ **`runData` 目前无产出**：`build.gradle` 里虽有 `data` 运行配置，但源码没有 `GatherDataEvent` 与 `DataProvider`，数据资源全部手写在 `src/main/resources/`，`src/generated/` 并不存在。
 

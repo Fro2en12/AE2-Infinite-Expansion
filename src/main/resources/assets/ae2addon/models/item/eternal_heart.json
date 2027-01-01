@@ -1,6 +1,6 @@
 {
   "parent": "item/generated",
   "textures": {
-    "layer0": "ae2addon:item/222"
+    "layer0": "ae2addon:item/eternal_heart"
   }
 }

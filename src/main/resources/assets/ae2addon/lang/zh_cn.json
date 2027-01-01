@@ -55,6 +55,7 @@
   "gui.ae2addon.cpu.lane.destroyed": "%s：已销毁",
   "gui.ae2addon.cpu.lane.idle": "%s：空闲",
   "gui.ae2addon.cpu.lane.working": "%s：工作中",
+  "gui.ae2addon.cpu.lane.working_item": "%s：%s",
   "gui.ae2addon.cpu.lane.progress": "%s：%s %s%%",
   "gui.ae2addon.mode_select.title": "§l选择存储模式",
   "gui.ae2addon.mode_select.hint": "§7右键可配置自定义模式",

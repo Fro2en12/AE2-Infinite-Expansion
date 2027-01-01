@@ -55,6 +55,7 @@
   "gui.ae2addon.cpu.lane.destroyed": "%s: destroyed",
   "gui.ae2addon.cpu.lane.idle": "%s: idle",
   "gui.ae2addon.cpu.lane.working": "%s: working",
+  "gui.ae2addon.cpu.lane.working_item": "%s: %s",
   "gui.ae2addon.cpu.lane.progress": "%s: %s %s%%",
   "gui.ae2addon.mode_select.title": "§lSelect Storage Mode",
   "gui.ae2addon.mode_select.hint": "§7Right-click to configure custom mode",

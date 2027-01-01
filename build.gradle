@@ -3,6 +3,9 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.143'
 }
 
+group = project.mod_group
+version = project.mod_version
+
 base {
     archivesName = 'ae2-addon'
 }
@@ -81,9 +84,6 @@ dependencies {
     compileOnly "maven.modrinth:jade:15.10.6+neoforge"
     runtimeOnly "maven.modrinth:jade:15.10.6+neoforge"
 
-    // AppliedE 1.0.8-beta（NeoForge 1.21.1）— EMC 通道注册（编译+运行）
-    compileOnly "maven.modrinth:appliede:1.0.8-beta"
-    runtimeOnly "maven.modrinth:appliede:1.0.8-beta"
     // 可选集成（运行时无则跳过；仅编译期需要）
     compileOnly "maven.modrinth:appflux:1.21-2.1.4-neoforge"
     compileOnly "maven.modrinth:extendedae-plus:1.21.1-1.4.3"
@@ -102,6 +102,13 @@ jar {
                 "Implementation-Vendor"   : "Tendo Alice",
                 "Implementation-Timestamp": new Date().format("yyyy-MM-dd'T'HH:mm:ssZ")
         ])
+    }
+}
+
+tasks.named('processResources', ProcessResources).configure {
+    inputs.property 'mod_version', project.version
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand 'mod_version': project.version
     }
 }
 
