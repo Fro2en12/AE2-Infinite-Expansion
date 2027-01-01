@@ -182,5 +182,9 @@
   "ae2addon.jade.group.others": "§7Others",
   "ae2addon.jade.more": "§7… and %s more",
   "block.ae2addon.assembler_core": "Infinite Assembly Processor Core",
-  "gui.ae2addon.assembler.title": "Assembly Processor Patterns"
+  "gui.ae2addon.assembler.title": "Assembly Processor Patterns",
+  "config.jade.plugin_ae2addon.feeder_view": "Infinite Interface Reservoir",
+  "config.jade.plugin_ae2addon.feeder_data": "Infinite Interface Reservoir Data",
+  "tooltip.ae2addon.infinite_crafting_storage.usage": "§7Internal component for the 3x5x3 Integrated CPU multiblock (at least 1 required); does not act as a standalone AE2 Crafting CPU.",
+  "tooltip.ae2addon.infinite_co_processing.usage": "§7Internal component for the 3x5x3 Integrated CPU multiblock (enables parallel threads); does not act as a standalone AE2 Crafting CPU."
 }
