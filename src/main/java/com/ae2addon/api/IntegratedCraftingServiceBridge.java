@@ -20,4 +20,7 @@ public interface IntegratedCraftingServiceBridge {
      * 把 CPU 注册进 CraftingService.craftingCPUClusters 集合。
      */
     void ae2addon$registerCpu(CraftingCPUCluster cluster);
+
+    /** 优先复用原机器已注册的请求端，避免把产物交给错误的接收者。 */
+    appeng.crafting.CraftingLink ae2addon$requestLink(java.util.UUID craftId);
 }

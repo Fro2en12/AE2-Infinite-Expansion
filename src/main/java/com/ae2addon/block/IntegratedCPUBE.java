@@ -47,6 +47,15 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
      */
     private final List<CraftingCPUCluster> virtualCpus = new ArrayList<>();
 
+    // 只保存在世界 NBT。拆除后放回同一位置的另一个核心不能继承旧订单。
+    private java.util.UUID anchorId = java.util.UUID.randomUUID();
+    private final List<CompoundTag> pendingVirtualCpuTags = new ArrayList<>();
+    private boolean restoreFailed;
+    private boolean needsAnchorSave;
+
+    public java.util.UUID getAnchorId() {
+        return anchorId;
+    }
     /**
      * 常驻空闲 lane 数（2026-08-22：1 → 16；2026-08-27：config idleLaneTarget 可配）。
      * 主簇忙时一个 tick 内 burst 建满，让巨型订单批次立即并行——原来 1 lane/tick
@@ -67,6 +76,10 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
     @Override
     public void onReady() {
         super.onReady();
+        if (needsAnchorSave && !isClientSide()) {
+            needsAnchorSave = false;
+            setChanged();
+        }
         IntegratedCPURegistry.register(this);
     }
 
@@ -215,6 +228,7 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
         if (!formed || getCluster() == null) {
             return;
         }
+        restorePendingVirtualCpus();
         if (!getCluster().isBusy()) {
             // 主簇空闲：清空空闲虚拟 lane（只留主簇），避免 16 个空转
             reapIdleLanes(0);
@@ -223,7 +237,7 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
         // 主簇忙：确保 IDLE_LANE_TARGET 个空闲 lane（一个 tick 内 burst 建满）
         int idleCount = 0;
         for (var cpu : virtualCpus) {
-            if (!cpu.isBusy() && !cpu.isDestroyed()) {
+            if (isAvailable(cpu)) {
                 idleCount++;
             }
         }
@@ -253,6 +267,8 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
                 }
                 continue;
             }
+            // 退料未完成的线程仍须参与 AE2 的 storeItems，不能回收。
+            if (!cpu.isBusy() && !cpu.craftingLogic.getInventory().list.isEmpty()) continue;
             if (!cpu.isBusy()) {
                 if (idleKept < keepIdle) {
                     idleKept++;
@@ -269,10 +285,7 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
                 var link = cpu.craftingLogic.getLastLink();
                 if (link != null && link.isCanceled()) {
                     cpu.cancelJob();
-                    iterator.remove();
-                    if (bridge != null) {
-                        bridge.ae2addon$unregisterCpu(cpu);
-                    }
+                    // 退料可能受网络空间限制，下一轮确认库存为空后再回收。
                 }
             } catch (RuntimeException ignored) {
                 // 反射/状态读取失败：保留 lane，下轮再试
@@ -306,7 +319,7 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
             return null;
         }
         for (var cpu : allCpus()) {
-            if (!cpu.isBusy() && !cpu.isDestroyed()) {
+            if (isAvailable(cpu)) {
                 return cpu;
             }
         }
@@ -398,19 +411,76 @@ public class IntegratedCPUBE extends CraftingBlockEntity {
         return changed;
     }
 
+    private static boolean isAvailable(CraftingCPUCluster cpu) {
+        return !cpu.isDestroyed() && !cpu.isBusy() && cpu.craftingLogic.getInventory().list.isEmpty();
+    }
+
+    // done() 会消费主簇的 previousState，因此等主簇构建完毕后才创建虚拟线程。
+    private void restorePendingVirtualCpus() {
+        if (pendingVirtualCpuTags.isEmpty() || restoreFailed || level == null || level.isClientSide
+                || isRemoved() || getCluster() == null || getPreviousState() != null) return;
+        var bridge = ae2addon$craftingBridge();
+        if (bridge == null) return;
+        var it = pendingVirtualCpuTags.iterator();
+        while (it.hasNext()) {
+            var saved = it.next();
+            var cpu = createVirtualCpu();
+            try {
+                cpu.readFromNBT(saved.copy(), level.registryAccess());
+                bridge.ae2addon$registerCpu(cpu);
+                it.remove();
+            } catch (RuntimeException ex) {
+                bridge.ae2addon$unregisterCpu(cpu);
+                virtualCpus.remove(cpu);
+                restoreFailed = true;
+                com.ae2addon.AE2Addon.LOGGER.error("虚拟 CPU 恢复失败，保留未读存档 {}", worldPosition, ex);
+                return;
+            }
+        }
+        setChanged();
+    }
+
     @Override
     public void saveAdditional(CompoundTag tag, net.minecraft.core.HolderLookup.Provider registries) {
         super.saveAdditional(tag, registries);
+        tag.putUUID("anchorId", anchorId);
         tag.putBoolean("formed", formed);
         tag.putBoolean("hasCo", hasCoProcessing);
+        net.minecraft.nbt.ListTag vcpuList = new net.minecraft.nbt.ListTag();
+        for (CompoundTag pending : pendingVirtualCpuTags) {
+            vcpuList.add(pending.copy());
+        }
+        for (CraftingCPUCluster cpu : virtualCpus) {
+            if (cpu.isDestroyed()) {
+                continue;
+            }
+            if (!cpu.isBusy() && cpu.craftingLogic.getInventory().list.isEmpty()) {
+                continue;
+            }
+            CompoundTag cpuTag = new CompoundTag();
+            cpu.writeToNBT(cpuTag, registries);
+            vcpuList.add(cpuTag);
+        }
+        if (!vcpuList.isEmpty()) {
+            tag.put("virtualCpus", vcpuList);
+        }
     }
 
-    // 1.21：AEBaseBlockEntity.loadAdditional 为 final，实际加载钩子是 loadTag
     @Override
     public void loadTag(CompoundTag tag, net.minecraft.core.HolderLookup.Provider registries) {
         super.loadTag(tag, registries);
         formed = tag.getBoolean("formed");
         hasCoProcessing = tag.getBoolean("hasCo");
+        needsAnchorSave = !tag.hasUUID("anchorId");
+        if (!needsAnchorSave) anchorId = tag.getUUID("anchorId");
+        restoreFailed = false;
+        pendingVirtualCpuTags.clear();
+        if (tag.contains("virtualCpus", net.minecraft.nbt.Tag.TAG_LIST)) {
+            var list = tag.getList("virtualCpus", net.minecraft.nbt.Tag.TAG_COMPOUND);
+            for (int i = 0; i < list.size(); i++) {
+                pendingVirtualCpuTags.add(list.getCompound(i).copy());
+            }
+        }
     }
 
     // ── 1.21 组件钩子：把 formed/hasCo 摊成 CUSTOM_DATA 组件，供战利品表 copy_components 抄取 ──

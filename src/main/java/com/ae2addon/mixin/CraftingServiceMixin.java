@@ -63,6 +63,15 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
     @Final
     private IGrid grid;
 
+    @Shadow @Final
+    private java.util.Map<java.util.UUID, appeng.crafting.CraftingLinkNexus> craftingLinks;
+
+    @Override
+    public appeng.crafting.CraftingLink ae2addon$requestLink(java.util.UUID craftId) {
+        var nexus = craftingLinks.get(craftId);
+        return nexus == null ? null : nexus.getRequest();
+    }
+
     /**
      * 超限订单上下文缓存（2026-08-21）：模拟拦截返回真 CraftingPlan 后，
      * 用 IdentityHashMap 按实例缓存 grid/level/simNode/perBatch/truncated
@@ -1038,8 +1047,10 @@ public abstract class CraftingServiceMixin implements IntegratedCraftingServiceB
 
     @Override
     public void ae2addon$registerCpu(CraftingCPUCluster cluster) {
-        if (cluster != null && !cluster.isDestroyed()) {
-            craftingCPUClusters.add(cluster);
+        if (cluster != null && !cluster.isDestroyed() && craftingCPUClusters.add(cluster)
+                && cluster.craftingLogic.getLastLink() instanceof appeng.crafting.CraftingLink link) {
+            // AE2 的 updateCPUClusters 仅为主簇登记已恢复的 link。
+            ((CraftingService) (Object) this).addLink(link);
         }
     }
 }
